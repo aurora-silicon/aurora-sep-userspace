@@ -6,7 +6,6 @@ enrolled finger of the same user, the driver reports no match, which is right,
 but logged a warning that read like a print filed under the wrong identity.
 Log it as what it is: the touch matched another enrolled print.
 
-Assisted-by: LLM
 ---
 diff --git a/libfprint/drivers/aurora/aurora.c b/libfprint/drivers/aurora/aurora.c
 index c14db48..9d1cc33 100644
