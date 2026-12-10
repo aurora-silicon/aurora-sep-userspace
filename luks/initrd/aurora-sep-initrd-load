@@ -42,6 +42,13 @@ case $mode in
 *) mode=1 ;;
 esac
 
+# Module insertion can succeed even when the platform probe fails because
+# NVMe has not finished scanning. The kernel selects and validates the store.
+# A missing udev link must not prevent the usual attach or passphrase fallback.
+if ! udevadm wait --timeout=10 /dev/disk/by-id/aurora-sep-store; then
+    log "internal store readiness was not confirmed; trying the key store driver"
+fi
+
 if ! modprobe apple_sep keystore_only="$mode"; then
     log "could not load apple_sep; volumes sealed by the Secure Enclave will ask for their passphrase"
     exit 0

@@ -8,7 +8,7 @@ Documentation=man:aurora-sep-cryptenroll(8)
 DefaultDependencies=no
 ConditionPathExists=/etc/initrd-release
 ConditionPathExists=/usr/lib/aurora-sep/initrd.conf
-After=systemd-modules-load.service
+After=systemd-modules-load.service systemd-udev-trigger.service
 Before=cryptsetup-pre.target
 Wants=cryptsetup-pre.target
 
