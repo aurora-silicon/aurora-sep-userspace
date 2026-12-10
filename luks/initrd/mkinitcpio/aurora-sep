@@ -85,6 +85,8 @@ build() {
 
     add_file "$AURORA_SEP_INITRD_DIR/aurora-sep-initrd-load" \
         /usr/lib/aurora-sep/aurora-sep-initrd-load 0755
+    add_file "$AURORA_SEP_INITRD_DIR/64-aurora-sep-store.rules" /usr/lib/udev/rules.d/64-aurora-sep-store.rules
+    add_binary udevadm
     add_binary mkdir
     add_binary modinfo
     add_file "$AURORA_SEP_INITRD_DIR/aurora-sep-initrd.service" \
