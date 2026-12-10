@@ -145,9 +145,11 @@ if AURORA_SEP_FDE_MOCK_NO_OS=1 no "$F" enroll --uid 60308 --unlock-key-file "$T/
 # ---- boot-chain = audit | require, at every unlock ----
 new_mac
 printf 'recovery = offline\n' >"$T/fde.conf"
+# Keep enrolment and the simulated initrd on the same test OS identity.
+I=$OS_A; BS=$I/sys/firmware/aurora/boot_security
+export AURORA_SEP_FDE_ROOT="$I"
 img=$T/i.img; newvol "$img"
 try "$F" enroll --user alice --unlock-key-file "$T/pass" --password-file "$T/alice" "$img" || fail "enroll i"
-I=$T/initrd; BS=$I/sys/firmware/aurora/boot_security
 mkdir -p "$I/etc" "$BS"; : >"$I/etc/initrd-release"
 st() { # <state|absent> [advisory] [measurements...]
 	rm -f "$BS/state" "$BS/advisory" "$BS/measurements"
@@ -158,7 +160,6 @@ st() { # <state|absent> [advisory] [measurements...]
 	return 0
 }
 H=0000000000000000000000000000000000000000000000000000000000000000
-export AURORA_SEP_FDE_ROOT="$I"
 st partial 1 "stage1 audit stage2 verified $H" "stage2 enforce u-boot verified $H"
 if try "$F" test --password-file "$T/alice" "$img" && said 'boot-chain = audit: require would refuse the Secure Enclave unlock of' &&
    said 'boot chain partial, advisory, first unverified link: stage1 stage2 (audit, verified)' && said "LUKS UUID $(cryptsetup luksUUID "$img")"; then
