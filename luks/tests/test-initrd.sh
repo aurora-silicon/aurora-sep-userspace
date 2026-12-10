@@ -170,6 +170,7 @@ FAKE_PARMS=$PARMS_NEW cpio_run "$T/m.log"
 if grep -q "^bin .*/libcryptsetup-token-aurora-sep.so$" "$T/m.log"; then pass "mkinitcpio: token plugin"; else fail "mkinitcpio: plugin"; fi
 if has "$T/m.log" "mod apple_sep" && has "$T/m.log" "mod algif_aead?" && has "$T/m.log" "mod ccm?"; then pass "mkinitcpio: apple_sep and AF_ALG ccm modules"; else fail "mkinitcpio: modules"; fi
 if has "$T/m.log" "file /var/lib/aurora-sep-keybag.bin 0600" && has "$T/m.log" "file /var/lib/aurora-sep-refkey.bin 0600"; then pass "mkinitcpio: key store copies 0600"; else fail "mkinitcpio: key store"; fi
+if grep -q '^file /usr/lib/systemd/system/cryptsetup-pre.target ' "$T/m.log"; then pass "mkinitcpio: includes the passive pre-target"; else fail "missing cryptsetup-pre.target"; fi
 if has "$T/m.log" "link /usr/lib/systemd/system/cryptsetup-pre.target.wants/aurora-sep-initrd.service -> ../aurora-sep-initrd.service"; then pass "mkinitcpio: unit wanted by cryptsetup-pre.target"; else fail "mkinitcpio: wants link"; fi
 if has "$T/m.log" "link /usr/lib/systemd/system/sysinit.target.wants/aurora-sep-initrd.service -> ../aurora-sep-initrd.service"; then pass "mkinitcpio: unit started from sysinit.target"; else fail "mkinitcpio: sysinit link"; fi
 if has "$T/m.log" "file /usr/lib/systemd/system/systemd-cryptsetup@.service.d/aurora-sep.conf "; then pass "mkinitcpio: cryptsetup wait drop-in"; else fail "mkinitcpio: drop-in"; fi
