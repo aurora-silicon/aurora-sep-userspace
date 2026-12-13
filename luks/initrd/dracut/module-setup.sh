@@ -127,7 +127,8 @@ install() {
         /usr/lib/aurora-sep/aurora-sep-initrd-load
     inst_simple "$AURORA_SEP_INITRD_DIR/aurora-sep-initrd.service" \
         "$systemdsystemunitdir/aurora-sep-initrd.service"
-    inst_multiple modprobe modinfo mkdir
+    inst_simple "$AURORA_SEP_INITRD_DIR/64-aurora-sep-store.rules" "/usr/lib/udev/rules.d/64-aurora-sep-store.rules"
+    inst_multiple modprobe modinfo mkdir udevadm
     # cryptsetup-pre.target is passive: nothing pulls it in unless a unit
     # ordered before it does. The unit Wants= it, so start the unit itself
     # from sysinit.target; then systemd-cryptsetup@ (After= the target) waits.
