@@ -171,6 +171,12 @@ def enclave_problems(config=None):
     return []
 
 
+def _find_modprobe():
+    return (shutil.which("modprobe")
+            or next((p for p in ("/usr/sbin/modprobe", "/sbin/modprobe")
+                     if os.path.exists(p)), None))
+
+
 def preflight(seal_helper):
     """Problems that would stop the daemon, as a list of strings."""
     bad = []
@@ -180,7 +186,13 @@ def preflight(seal_helper):
         bad.append("python3-cryptography is missing")
     else:
         bad += enclave_problems()
-    subprocess.run(["modprobe", "uhid"], capture_output=True, timeout=30)
+    if not os.path.exists("/dev/uhid"):
+        modprobe = _find_modprobe()
+        if modprobe:
+            try:
+                subprocess.run([modprobe, "uhid"], capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
     if not os.path.exists("/dev/uhid"):
         bad.append("/dev/uhid is missing (uhid module)")
     try:
