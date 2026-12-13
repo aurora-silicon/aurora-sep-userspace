@@ -242,7 +242,7 @@ index f72205d..574746a 100644
 +        self.addCleanup(gdbus.kill)
 +        gdbus.wait(timeout=10)
 +        with self.assertFprintError('AlreadyInUse'):
-+            raise GLib.GError(gdbus.stdout.read())
++            raise GLib.GError(gdbus.stdout.read().decode('utf-8', 'replace'))
 +        self.assertEqual(self.device.ListEnrolledFingers('(s)', 'testuser'), ['left-thumb'])
 +
 +        # And the reader still verifies.
