@@ -11,6 +11,7 @@ ListenStream=/run/aurora-touchid-rearm.sock
 SocketMode=0666
 Accept=yes
 MaxConnections=8
+MaxConnectionsPerSource=2
 
 [Install]
 WantedBy=sockets.target

@@ -1,5 +1,9 @@
 #%PAM-1.0
 # aurora-touchid-rearm checks here, once more, the password that a PAM stack
 # has just accepted, before it re-arms Touch ID. Local accounts only.
-auth       required     pam_unix.so
+auth       requisite    pam_faillock.so preauth silent
+auth       [success=1 default=bad] pam_unix.so
+auth       [default=die] pam_faillock.so authfail silent
+auth       required     pam_faillock.so authsucc silent
+account    required     pam_faillock.so
 account    required     pam_unix.so

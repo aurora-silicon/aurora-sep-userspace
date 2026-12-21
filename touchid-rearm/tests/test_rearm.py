@@ -504,6 +504,63 @@ class BootTest(unittest.TestCase):
         self.assertEqual(self.run_helper('--frobnicate').returncode, 2)
 
 
+class FaillockPolicyTest(unittest.TestCase):
+    """Shipped PAM stack and socket unit enforce pam_faillock and per-source concurrency limits."""
+
+    def setUp(self):
+        os.environ['AURORA_TEST_PASSWORD'] = 'right'
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.rig = Rig(self.tmpdir.name)
+        self.faillock_dir = Path(self.tmpdir.name) / 'faillock'
+        self.faillock_dir.mkdir()
+        faillock = system_module('pam_faillock.so')
+        shipped = (TOP / 'aurora-touchid-rearm.pam').read_text()
+        lines = []
+        for line in shipped.splitlines():
+            s = line.strip()
+            if not s or s.startswith('#'):
+                continue
+            line = line.replace('pam_faillock.so', f'{faillock} dir={self.faillock_dir} deny=3 unlock_time=600')
+            if 'auth' in line.split()[:1] and 'pam_unix.so' in line:
+                line = line.replace('pam_unix.so', f'{FAKE} password')
+            elif 'account' in line.split()[:1] and 'pam_unix.so' in line:
+                line = line.replace('pam_unix.so', f'{FAKE}')
+            lines.append(line)
+        (self.rig.conf / 'aurora-touchid-rearm').write_text('\n'.join(lines) + '\n')
+
+    def tearDown(self):
+        self.rig.stop()
+        self.tmpdir.cleanup()
+
+    def test_shipped_pam_config_includes_faillock(self):
+        text = (TOP / 'aurora-touchid-rearm.pam').read_text()
+        self.assertRegex(text, r'(?m)^auth\s+\S+\s+pam_faillock\.so\s+preauth\b')
+        self.assertRegex(text, r'(?m)^auth\s+\S+\s+pam_faillock\.so\s+authfail\b')
+        self.assertRegex(text, r'(?m)^auth\s+\S+\s+pam_faillock\.so\s+authsucc\b')
+        self.assertRegex(text, r'(?m)^account\s+required\s+pam_faillock\.so\b')
+
+    def test_socket_unit_limits_connections_per_source(self):
+        text = (TOP / 'aurora-touchid-rearm.socket').read_text()
+        self.assertRegex(text, r'(?m)^MaxConnectionsPerSource=[12]$')
+
+    def test_repeated_failures_lock_out_non_root_rearm(self):
+        self.rig.env['AURORA_REARM_TEST_PEER'] = str(os.getuid() or 1000)
+        self.rig.lock('locked')
+        for attempt in ('bad1', 'bad2', 'bad3'):
+            self.assertEqual(self.rig.direct(USER, attempt), 'refused password')
+            self.assertEqual(self.rig.state(), 'locked')
+        # After hitting deny=3, even the right password is refused until unlock_time or reset.
+        self.assertEqual(self.rig.direct(USER, 'right'), 'refused password')
+        self.assertEqual(self.rig.state(), 'locked')
+
+    def test_valid_password_within_limit_rearms_and_clears_failures(self):
+        self.rig.env['AURORA_REARM_TEST_PEER'] = str(os.getuid() or 1000)
+        self.rig.lock('locked')
+        self.assertEqual(self.rig.direct(USER, 'bad1'), 'refused password')
+        self.assertEqual(self.rig.direct(USER, 'right'), 'ok rearmed')
+        self.assertEqual(self.rig.state(), 'rearmed')
+
+
 if __name__ == '__main__':
     for f in (MODULE, HELPER, FAKE, DRIVER):
         if not f.exists():
