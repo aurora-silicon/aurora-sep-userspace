@@ -108,6 +108,7 @@ install: all
 # Shared by the dracut module, the mkinitcpio hook and the NixOS module.
 install-initrd:
 	install -Dm644 initrd/aurora-sep-initrd.service $(DESTDIR)$(INITRDDIR)/aurora-sep-initrd.service
+	install -Dm644 initrd/64-aurora-sep-store.rules $(DESTDIR)$(INITRDDIR)/64-aurora-sep-store.rules
 	install -Dm755 initrd/aurora-sep-initrd-load $(DESTDIR)$(INITRDDIR)/aurora-sep-initrd-load
 	install -Dm644 initrd/aurora-sep-cryptsetup.conf $(DESTDIR)$(INITRDDIR)/aurora-sep-cryptsetup.conf
 	install -Dm755 initrd/aurora-sep-initrd-check $(DESTDIR)$(LIBEXECDIR)/aurora-sep-initrd-check
