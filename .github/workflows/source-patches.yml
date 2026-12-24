@@ -13,7 +13,8 @@ jobs:
       - name: Apply libfprint patches to the packaged release
         run: |
           curl -fsSL https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/v1.94.100/libfprint-v1.94.100.tar.gz -o libfprint.tar.gz
-          tar -xzf libfprint.tar.gz
+          mkdir libfprint-v1.94.100
+          tar -xzf libfprint.tar.gz -C libfprint-v1.94.100 --strip-components=1
           cd libfprint-v1.94.100
           git init -q
           git apply ../libfprint/libfprint-1.94.100-apple-sep.patch
@@ -48,7 +49,8 @@ jobs:
       - name: Apply fprintd patch to the packaged release
         run: |
           curl -fsSL https://gitlab.freedesktop.org/libfprint/fprintd/-/archive/v1.94.5/fprintd-v1.94.5.tar.gz -o fprintd.tar.gz
-          tar -xzf fprintd.tar.gz
+          mkdir fprintd-v1.94.5
+          tar -xzf fprintd.tar.gz -C fprintd-v1.94.5 --strip-components=1
           cd fprintd-v1.94.5
           git init -q
           git apply ../fprintd/0001-preserve-print-on-device-delete-failure.patch
@@ -178,7 +180,8 @@ jobs:
       - name: Build packaged Aurora libfprint driver
         run: |
           curl -fsSL https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/v1.94.100/libfprint-v1.94.100.tar.gz -o libfprint.tar.gz
-          tar -xzf libfprint.tar.gz
+          mkdir libfprint-v1.94.100
+          tar -xzf libfprint.tar.gz -C libfprint-v1.94.100 --strip-components=1
           cd libfprint-v1.94.100
           git init -q
           git apply ../libfprint/libfprint-1.94.100-apple-sep.patch
@@ -199,7 +202,8 @@ jobs:
       - name: Build patched fprintd
         run: |
           curl -fsSL https://gitlab.freedesktop.org/libfprint/fprintd/-/archive/v1.94.5/fprintd-v1.94.5.tar.gz -o fprintd.tar.gz
-          tar -xzf fprintd.tar.gz
+          mkdir fprintd-v1.94.5
+          tar -xzf fprintd.tar.gz -C fprintd-v1.94.5 --strip-components=1
           cd fprintd-v1.94.5
           git init -q
           git apply ../fprintd/0001-preserve-print-on-device-delete-failure.patch
