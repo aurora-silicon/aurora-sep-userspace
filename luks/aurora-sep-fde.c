@@ -262,6 +262,29 @@ static int add_offline_recovery_slot(struct crypt_device *cd, long uid, const ch
 	return ks;
 }
 
+/*
+ * Takes back a recovery enrolment whose key nobody was given. The token goes
+ * first: remove-passphrase must never count it as a way into the volume.
+ */
+static void drop_recovery(struct crypt_device *cd, long uid, int ks, int offline_ks)
+{
+	struct fde_token t;
+	int tok = find_token(cd, uid, SEP_FDE_ROLE_RECOVERY, &t);
+	int r = tok;
+
+	if (tok >= 0) {
+		fde_token_free(&t);
+		r = crypt_token_json_set(cd, tok, NULL);
+	}
+	if (r >= 0 && offline_ks >= 0)
+		r = crypt_keyslot_destroy(cd, offline_ks);
+	if (r >= 0)
+		r = crypt_keyslot_destroy(cd, ks);
+	if (r < 0)
+		fprintf(stderr, "aurora-sep-fde: removing the unfinished recovery key failed (%s); it opens "
+			"nothing you have, make a new one with recovery --replace\n", strerror(-r));
+}
+
 static int cmd_enroll(struct crypt_device *cd, const struct opts *o, int recovery,
 		      const char *have, size_t have_len)
 {
@@ -269,7 +292,7 @@ static int cmd_enroll(struct crypt_device *cd, const struct opts *o, int recover
 	char existing[SECRET_MAX], pw[SECRET_MAX], rk[SEP_FDE_RK_LEN + 1];
 	struct fde_token t, other;
 	size_t elen = 0, plen = 0;
-	int ks, r;
+	int ks = -1, oks = -1, rkfd = -1, r;
 
 	if (o->uid < SEP_FDE_UID_MIN)
 		return -EINVAL;
@@ -288,6 +311,17 @@ static int cmd_enroll(struct crypt_device *cd, const struct opts *o, int recover
 		r = get_key(o->unlock_key_file, "Existing LUKS passphrase: ", existing, &elen);
 		if (r)
 			return r;
+	}
+	/* Before the enclave or the header change: a key that cannot be saved is not made. */
+	if (recovery && o->recovery_key_file) {
+		rkfd = open(o->recovery_key_file, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+		if (rkfd < 0) {
+			r = -errno;
+			fprintf(stderr, "aurora-sep-fde: cannot create the recovery key file %s (%s)\n",
+				o->recovery_key_file, strerror(-r));
+			sep_wipe(existing, sizeof(existing));
+			return r;
+		}
 	}
 	if (recovery) {
 		r = fde_recovery_key_new(rk);
@@ -323,8 +357,7 @@ static int cmd_enroll(struct crypt_device *cd, const struct opts *o, int recover
 	if (r)
 		goto out;
 	if (recovery && !o->sep_only) {
-		int oks = add_offline_recovery_slot(cd, o->uid, existing, elen, rk);
-
+		oks = add_offline_recovery_slot(cd, o->uid, existing, elen, rk);
 		if (oks < 0) {
 			r = oks;
 			fprintf(stderr, "aurora-sep-fde: adding the offline recovery keyslot failed (%s)\n",
@@ -338,14 +371,15 @@ static int cmd_enroll(struct crypt_device *cd, const struct opts *o, int recover
 	}
 	if (recovery) {
 		if (o->recovery_key_file) {
-			int fd = open(o->recovery_key_file, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			int bad = write(rkfd, rk, strlen(rk)) != (ssize_t)strlen(rk);
 
-			if (fd < 0 || write(fd, rk, strlen(rk)) != (ssize_t)strlen(rk)) {
+			bad |= close(rkfd) != 0;
+			rkfd = -1;
+			if (bad) {
 				r = -EIO;
+				unlink(o->recovery_key_file);
 				fprintf(stderr, "aurora-sep-fde: cannot write the recovery key file\n");
 			}
-			if (fd >= 0)
-				close(fd);
 		} else {
 			printf("Recovery key (write it down; it is shown once):\n\n    %s\n\n", rk);
 		}
@@ -354,6 +388,12 @@ static int cmd_enroll(struct crypt_device *cd, const struct opts *o, int recover
 		printf("enrolled: keyslot %d, %s, bag uid %ld\n", ks,
 		       recovery ? "recovery key" : "password", o->uid);
 out:
+	if (r && recovery && ks >= 0)
+		drop_recovery(cd, o->uid, ks, oks);
+	if (rkfd >= 0) {
+		close(rkfd);
+		unlink(o->recovery_key_file);
+	}
 	sep_wipe(secret, sizeof(secret));
 	sep_wipe(existing, sizeof(existing));
 	sep_wipe(rk, sizeof(rk));
@@ -1235,6 +1275,7 @@ static int cmd_recovery(struct crypt_device *cd, struct opts *o)
 	char have[SEP_FDE_PASS_LEN + 1];
 	struct fde_token old;
 	struct fde_user auth;
+	struct fde_state st;
 	int old_tok, old_ks = -1, old_off = -1, use_auth = 0, r;
 	long old_uid = -1;
 
@@ -1250,8 +1291,12 @@ static int cmd_recovery(struct crypt_device *cd, struct opts *o)
 			return -EEXIST;
 		}
 	}
-	if (o->uid < 0)
+	if (o->uid < 0) {
 		o->uid = recovery_bag_uid(cd, &o->conf, old_uid);
+		/* Held since a failed attempt this boot: take the other uid. */
+		if (old_tok < 0 && fde_bag_state((uint32_t)o->uid, &st) == 0)
+			o->uid = recovery_bag_uid(cd, &o->conf, o->uid);
+	}
 	if (!o->unlock_key_file && (o->auth_user || o->auth_password_file || old_tok >= 0)) {
 		r = authorize(cd, o, secret, &auth);
 		if (r)
