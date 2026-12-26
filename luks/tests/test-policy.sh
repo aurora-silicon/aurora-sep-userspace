@@ -72,6 +72,38 @@ img=$T/b.img; newvol "$img"
 if try "$F" recovery --uid 60301 --unlock-key-file "$T/pass" --recovery-key-file "$T/rk-b" "$img" && offline_opens "$img" "$T/rk-b"; then
 	pass "fde.conf without the key: offline"; else fail "empty conf"; fi
 
+# ---- a recovery key that could not be handed over leaves nothing behind ----
+new_mac
+tokens() { "$F" status "$1" | grep -c ', recovery' || :; }
+slots() { $CS0 luksDump "$1" | grep -c '^  [0-9]*: luks2' || :; }
+img=$T/r.img; newvol "$img"
+try "$F" enroll --user alice --unlock-key-file "$T/pass" --password-file "$T/alice" "$img" || fail "enroll alice r"
+echo kept >"$T/rk-r"; before=$(slots "$img")
+if no "$F" recovery --unlock-key-file "$T/pass" --recovery-key-file "$T/rk-r" "$img" && [ "$(cat "$T/rk-r")" = kept ]; then
+	pass "an existing recovery key file is refused and kept"; else fail "existing key file"; fi
+if [ "$(tokens "$img")" = 0 ] && [ "$(slots "$img")" = "$before" ]; then
+	pass "no recovery token or keyslot without its key"; else fail "left behind: $(tokens "$img") token(s), $(slots "$img") keyslots, not $before"; fi
+if no "$F" remove-passphrase --unlock-key-file "$T/pass" "$img" && offline_opens "$img" "$T/pass"; then
+	pass "the passphrase stays while nobody has a recovery key"; else fail "passphrase removed without a recovery key"; fi
+img=$T/s.img; newvol "$img"
+try "$F" recovery --unlock-key-file "$T/pass" --recovery-key-file "$T/rk-s" "$img" || fail "recovery s"
+before=$(slots "$img")
+no "$F" recovery --replace --unlock-key-file "$T/pass" --recovery-key-file "$T/rk-s" "$img" || fail "replace into an existing file"
+if [ "$(tokens "$img")" = 1 ] && [ "$(slots "$img")" = "$before" ] && offline_opens "$img" "$T/rk-s" &&
+   "$F" test --recovery-key-file "$T/rk-s" "$img" >/dev/null 2>&1; then
+	pass "a failed --replace keeps the old recovery key, and only that"; else fail "failed --replace"; fi
+# room for three keyslots: the offline one fails after the token is written
+img=$T/t.img; rm -f "$img"; truncate -s 32M "$img"
+$CS0 luksFormat --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --luks2-metadata-size 128k \
+	--luks2-keyslots-size 768k "$img" "$T/pass"
+try "$F" enroll --user alice --unlock-key-file "$T/pass" --password-file "$T/alice" "$img" || fail "enroll alice t"
+if no "$F" recovery --unlock-key-file "$T/pass" --recovery-key-file "$T/rk-t" "$img" && said 'adding the offline recovery keyslot failed' &&
+   [ "$(tokens "$img")" = 0 ] && [ "$(slots "$img")" = 2 ] && [ ! -e "$T/rk-t" ]; then
+	pass "no room for the offline keyslot: token, keyslot and key file are gone"; else fail "offline keyslot failure"; fi
+if try "$F" recovery --sep-only --unlock-key-file "$T/pass" --recovery-key-file "$T/rk-t" "$img" &&
+   "$F" test --recovery-key-file "$T/rk-t" "$img" >/dev/null 2>&1; then
+	pass "a second try works in the same boot"; else fail "second try in the same boot"; fi
+
 # ---- SEP only: fde.conf or --sep-only ----
 printf 'recovery = sep-only\n' >"$T/fde.conf"
 img=$T/c.img; newvol "$img"
