@@ -108,6 +108,16 @@ class Rig:
                              capture_output=True, text=True, check=True, timeout=30)
         return int(out.stdout)
 
+    def exit_status(self, password, fields=('service=sudo', 'host=local')):
+        """The helper's answer and its exit status, which decides whether systemd reports a failed unit."""
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            ours.settimeout(20)
+            ours.sendall(MAGIC + b''.join(f.encode() + b'\0' for f in (USER, password, *fields)))
+            ours.shutdown(socket.SHUT_WR)
+            out = subprocess.run([HELPER], stdin=theirs, stdout=theirs, env=self.env, check=False, timeout=20)
+            return ours.recv(256).decode().strip(), out.returncode
+
     def direct(self, user, password, raw=None, fields=('service=gdm-password', 'host=local')):
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         c.connect(self.sock)
@@ -232,6 +242,38 @@ class RearmTest(unittest.TestCase):
         self.assertEqual(self.rig.authenticate('gdm-password', 'right', rhost='192.0.2.7'), PAM_SUCCESS)
         self.assertEqual(self.rig.authenticate('login', 'right', rhost='192.0.2.7'), PAM_SUCCESS)
         self.assertEqual(self.rig.state(), 'required')
+
+    def test_no_prints_is_no_failed_unit(self):
+        # Every sudo of an account without prints gets this answer until the
+        # boot's first login at the screen.
+        self.rig.env['AURORA_REARM_TEST_PEER'] = '0'
+        self.drop_prints()
+        self.rig.lock('required')
+        self.assertEqual(self.rig.exit_status('right'), ('refused no enrolled fingerprints', 0))
+        self.rig.lock('required-old')
+        self.assertEqual(self.rig.exit_status('right', fields=('service=login', 'host=local')),
+                         ('refused no enrolled fingerprints', 0))
+        self.assertEqual(self.rig.state(), 'required-old')
+
+    def test_unreadable_prints_are_a_failed_unit(self):
+        # Something is there, but it cannot be read as the account's
+        # directory. That is not the normal "no fingerprints".
+        self.rig.env['AURORA_REARM_TEST_PEER'] = '0'
+        self.drop_prints()
+        (self.rig.fprint / USER).rmdir()
+        (self.rig.fprint / USER).write_text('')
+        for state, service in (('locked', 'sudo'), ('required', 'sudo'), ('required-old', 'login')):
+            self.rig.lock(state)
+            self.assertEqual(self.rig.exit_status('right', fields=(f'service={service}', 'host=local')),
+                             ('refused no enrolled fingerprints', 1))
+            self.assertEqual(self.rig.state(), state)
+
+    def test_other_refusals_are_failed_units(self):
+        self.rig.env['AURORA_REARM_TEST_PEER'] = '0'
+        self.rig.lock('required')
+        self.assertEqual(self.rig.exit_status('wrong'), ('refused password', 1))
+        self.rig.env['AURORA_REARM_TEST_PEER'] = str(os.getuid() + 1)
+        self.assertEqual(self.rig.exit_status('right'), ("refused not the caller's account", 1))
 
     def test_fields_need_service_and_host(self):
         self.rig.env['AURORA_REARM_TEST_PEER'] = '0'

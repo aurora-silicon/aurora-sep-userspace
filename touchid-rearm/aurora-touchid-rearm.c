@@ -358,7 +358,10 @@ static int plausible_user(const char *user)
 	       strcmp(user, ".") != 0 && strcmp(user, "..") != 0;
 }
 
-/* fprintd keeps a user's prints under /var/lib/fprint/<user>/. */
+/*
+ * fprintd keeps a user's prints under /var/lib/fprint/<user>/.
+ * -1 (and a line in the log) if it cannot be read.
+ */
 static int has_prints(const char *user)
 {
 	char path[512];
@@ -369,11 +372,16 @@ static int has_prints(const char *user)
 	if (snprintf(path, sizeof(path), "%s/%s", fprint_dir(), user) >= (int)sizeof(path))
 		return 0;
 	d = opendir(path);
-	if (!d)
-		return 0;
-	while (!found && (e = readdir(d)))
+	if (d)
+		errno = 0;
+	while (d && !found && (e = readdir(d)))
 		found = strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0;
-	closedir(d);
+	if (!found && errno && errno != ENOENT) {
+		syslog(LOG_ERR, "cannot tell whether %s has fingerprints: %s: %m", user, path);
+		found = -1;
+	}
+	if (d)
+		closedir(d);
 	return found;
 }
 
@@ -558,7 +566,7 @@ static int serve(char *req, size_t len, uid_t peer)
 	 */
 	boot_wait = locked && (flags & SEP_BIO_LOCKOUT_FLAG_AFTER_BOOT);
 	prints = has_prints(user);
-	if (!prints) {
+	if (prints <= 0) {
 		if (!locked && peer == 0) {
 			/*
 			 * Nothing to arm. Pending failed matches stay for an
@@ -568,8 +576,9 @@ static int serve(char *req, size_t len, uid_t peer)
 			return 0;
 		}
 		if (!(boot_wait && peer == 0 && at_login)) {
-			answer("refused no enrolled fingerprints\n");
-			return 1;
+			/* Normal for an account without prints, so no failed unit. */
+			answer(AURORA_REARM_NO_PRINTS "\n");
+			return prints < 0;
 		}
 		if (!password_verifies(user, password)) {
 			syslog(LOG_WARNING, "refused to end the wait after boot for %s: the password did not verify",
@@ -581,11 +590,11 @@ static int serve(char *req, size_t len, uid_t peer)
 			if (errno == EINVAL) {
 				syslog(LOG_NOTICE, "Touch ID still waits for a password after boot: %s has no fingerprints, and this kernel cannot end only that wait",
 				       user);
-				answer("refused no enrolled fingerprints\n");
-			} else {
-				syslog(LOG_ERR, "the driver did not end the wait after boot for %s: %m", user);
-				answer("error the driver did not re-arm\n");
+				answer(AURORA_REARM_NO_PRINTS "\n");
+				return prints < 0;
 			}
+			syslog(LOG_ERR, "the driver did not end the wait after boot for %s: %m", user);
+			answer("error the driver did not re-arm\n");
 			return 1;
 		}
 		if (lockout_state(&failures, &flags) == NOT_LOCKED) {

@@ -163,7 +163,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc,
 	if (strcmp(answer, "ok rearmed") == 0)
 		pam_syslog(pamh, LOG_INFO, "Touch ID re-armed after the password of %s",
 			   (const char *)user);
-	else if (strncmp(answer, "ok", 2) == 0) {
+	else if (strncmp(answer, "ok", 2) == 0 || strcmp(answer, AURORA_REARM_NO_PRINTS) == 0) {
 		if (debug)
 			pam_syslog(pamh, LOG_DEBUG, "re-arm service: %s", answer);
 	} else
