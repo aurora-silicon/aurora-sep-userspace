@@ -23,8 +23,8 @@
  *    password arms Touch ID for fingers enrolled later, as on macOS. Such a
  *    password ends only that wait (SEP_BIO_REARM_FLAG_BOOT_WAIT_ONLY); a
  *    lockout still needs the password of an account with prints.
- *  - The password must verify through the "aurora-touchid-rearm" PAM service,
- *    which is pam_unix alone.
+ *  - The password must verify through the "aurora-touchid-rearm" PAM service
+ *    (pam_unix with pam_faillock).
  *
  * Only then does it ask the apple_sep driver to re-arm Touch ID
  * (SEP_BIO_REARM on /dev/sep-bio-rearm, root only). Lock screens that run

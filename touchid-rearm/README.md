@@ -23,7 +23,7 @@ asks for the password, and the password ends the lockout. With the
    password oracle here. When it goes on, it checks that the caller is root
    or that user, that the user has enrolled prints (not needed for the wait
    after boot, see below), and that the password verifies through its own PAM
-   service (pam_unix alone). Only then does it
+   service (pam_unix with pam_faillock). Only then does it
    pass that password in a `SEP_BIO_REARM` call on `/dev/sep-bio-rearm`;
    both userspace and the kernel wipe their temporary copies after the
    request. Without a lockout the call clears pending failed matches, as a
