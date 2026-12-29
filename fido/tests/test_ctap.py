@@ -891,6 +891,65 @@ class CtapHidTest(unittest.TestCase):
         c, cmd, data = read_msg(self.dev)
         self.assertEqual((c, cmd, data), (cid, ctaphid.CMD_CBOR, bytes([E.ERR_KEEPALIVE_CANCEL])))
 
+    def test_run_blocks_when_idle_and_wakes_on_fd(self):
+        import select as _select
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        timeouts = []
+
+        class BlockingDev(FakeDev):
+            def poll(self, timeout=None, wake_fd=None):
+                timeouts.append(timeout)
+                r, _, _ = _select.select([wake_fd], [], [], timeout)
+                if wake_fd in r:
+                    return None
+                return None
+
+        dev = BlockingDev()
+        hid = ctaphid.CtapHid(dev, self.rig.auth, self.rig.u2f)
+        stop = threading.Event()
+        t = threading.Thread(target=hid.run, args=(stop, wake_r), daemon=True)
+        t.start()
+        time.sleep(0.05)
+        stop.set()
+        os.write(wake_w, b"\0")
+        t.join(timeout=1.0)
+        os.close(wake_r)
+        os.close(wake_w)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(timeouts, [None])
+
+    def test_run_assembly_timeout_uses_remaining_deadline(self):
+        cid = self.init()
+        # Send only the initial packet of a 100-byte PING so assembly stays open.
+        init_pkt = ctaphid.frames(cid, ctaphid.CMD_PING, b"x" * 100)[0]
+        timeouts = []
+        stop = threading.Event()
+        sent_init = False
+
+        class AssemblyDev(FakeDev):
+            def poll(self, timeout=None, wake_fd=None):
+                nonlocal sent_init
+                timeouts.append(timeout)
+                if not sent_init:
+                    sent_init = True
+                    return init_pkt
+                # Advance clock past ASSEMBLY_TIMEOUT on the bounded wait.
+                clock.t += timeout
+                stop.set()
+                return None
+
+        clock = Clock()
+        dev = AssemblyDev()
+        hid = ctaphid.CtapHid(dev, self.rig.auth, self.rig.u2f, clock=clock)
+        hid.channels.add(cid)
+        hid.run(stop, wake_fd=0)
+        self.assertIsNone(timeouts[0])
+        self.assertAlmostEqual(timeouts[1], ctaphid.ASSEMBLY_TIMEOUT, places=6)
+        c, cmd, data = read_msg(dev)
+        self.assertEqual((c, cmd, data), (cid, ctaphid.CMD_ERROR, bytes([E.ERR_TIMEOUT])))
+
 
 class BackendTest(unittest.TestCase):
     def test_no_sep_key_no_service(self):

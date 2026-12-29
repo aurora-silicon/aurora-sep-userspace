@@ -71,10 +71,11 @@ class UhidDevice:
             raise ValueError("report must be 64 bytes")
         os.write(self.fd, _pad(struct.pack("<IH", UHID_INPUT2, REPORT_SIZE) + report))
 
-    def poll(self, timeout):
-        """Next output report (64 bytes), or None when the timeout passed or the event was not one."""
-        r, _, _ = select.select([self.fd], [], [], timeout)
-        if not r:
+    def poll(self, timeout=None, wake_fd=None):
+        """Next output report (64 bytes), or None when the timeout passed, wake_fd fired, or the event was not one."""
+        fds = [self.fd] if wake_fd is None else [self.fd, wake_fd]
+        r, _, _ = select.select(fds, [], [], timeout)
+        if self.fd not in r:
             return None
         ev = os.read(self.fd, EVENT_SIZE)
         if len(ev) < 4:

@@ -220,17 +220,31 @@ def serve(auth, u, device_factory, run_dir=None, info=None):
     dev = device_factory()
     hid = ctaphid.CtapHid(dev, auth, u)
     stop = threading.Event()
-    for s in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(s, lambda *_: stop.set())
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def on_signal(*_):
+        stop.set()
+        try:
+            os.write(wake_w, b"\0")
+        except OSError:
+            pass
+
+    prev_handlers = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     log.info("security key ready (keys: %s, Touch ID checked by the Secure Enclave)",
              getattr(getattr(auth, "backend", None), "name", "per-user agents"))
     write_status(run_dir, dict(info or {}, pid=os.getpid(), ready=True))
     try:
-        hid.run(stop)
+        hid.run(stop, wake_fd=wake_r)
     finally:
+        for s, h in prev_handlers.items():
+            signal.signal(s, h)
         if u:
             u.presence.stop()
         dev.close()
+        os.close(wake_r)
+        os.close(wake_w)
         if run_dir:
             try:
                 os.unlink(os.path.join(run_dir, "status.json"))

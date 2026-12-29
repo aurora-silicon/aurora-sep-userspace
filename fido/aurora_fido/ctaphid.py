@@ -102,10 +102,17 @@ class CtapHid:
 
     # -- input ----------------------------------------------------------------------
 
-    def run(self, stop):
+    def run(self, stop, wake_fd=None):
         while not stop.is_set():
-            report = self.dev.poll(0.1)
-            if self.asm and self.clock() - self.asm.t > ASSEMBLY_TIMEOUT:
+            if self.asm is not None:
+                timeout = max(0.0, self.asm.t + ASSEMBLY_TIMEOUT - self.clock())
+            else:
+                timeout = None if wake_fd is not None else 0.1
+            if wake_fd is not None:
+                report = self.dev.poll(timeout, wake_fd=wake_fd)
+            else:
+                report = self.dev.poll(timeout)
+            if self.asm and self.clock() - self.asm.t >= ASSEMBLY_TIMEOUT:
                 self.error(self.asm.cid, ERR_TIMEOUT)
                 self.asm = None
             if report is not None:
