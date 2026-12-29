@@ -85,6 +85,11 @@ build() {
 
     add_file "$AURORA_SEP_INITRD_DIR/aurora-sep-initrd-load" \
         /usr/lib/aurora-sep/aurora-sep-initrd-load 0755
+    # sd-encrypt installs cryptsetup.target. Ordering alone does not copy
+    # the passive pre-target into the image.
+    add_file /usr/lib/systemd/system/cryptsetup-pre.target
+    add_file "$AURORA_SEP_INITRD_DIR/64-aurora-sep-store.rules" /usr/lib/udev/rules.d/64-aurora-sep-store.rules
+    add_binary udevadm
     add_binary mkdir
     add_binary modinfo
     add_file "$AURORA_SEP_INITRD_DIR/aurora-sep-initrd.service" \

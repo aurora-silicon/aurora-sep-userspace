@@ -170,6 +170,7 @@ FAKE_PARMS=$PARMS_NEW cpio_run "$T/m.log"
 if grep -q "^bin .*/libcryptsetup-token-aurora-sep.so$" "$T/m.log"; then pass "mkinitcpio: token plugin"; else fail "mkinitcpio: plugin"; fi
 if has "$T/m.log" "mod apple_sep" && has "$T/m.log" "mod algif_aead?" && has "$T/m.log" "mod ccm?"; then pass "mkinitcpio: apple_sep and AF_ALG ccm modules"; else fail "mkinitcpio: modules"; fi
 if has "$T/m.log" "file /var/lib/aurora-sep-keybag.bin 0600" && has "$T/m.log" "file /var/lib/aurora-sep-refkey.bin 0600"; then pass "mkinitcpio: key store copies 0600"; else fail "mkinitcpio: key store"; fi
+if grep -q '^file /usr/lib/systemd/system/cryptsetup-pre.target ' "$T/m.log"; then pass "mkinitcpio: includes the passive pre-target"; else fail "missing cryptsetup-pre.target"; fi
 if has "$T/m.log" "link /usr/lib/systemd/system/cryptsetup-pre.target.wants/aurora-sep-initrd.service -> ../aurora-sep-initrd.service"; then pass "mkinitcpio: unit wanted by cryptsetup-pre.target"; else fail "mkinitcpio: wants link"; fi
 if has "$T/m.log" "link /usr/lib/systemd/system/sysinit.target.wants/aurora-sep-initrd.service -> ../aurora-sep-initrd.service"; then pass "mkinitcpio: unit started from sysinit.target"; else fail "mkinitcpio: sysinit link"; fi
 if has "$T/m.log" "file /usr/lib/systemd/system/systemd-cryptsetup@.service.d/aurora-sep.conf "; then pass "mkinitcpio: cryptsetup wait drop-in"; else fail "mkinitcpio: drop-in"; fi
@@ -214,15 +215,30 @@ if grep -qx 'Before=cryptsetup-pre.target' "$u" && grep -qx 'DefaultDependencies
 if grep -q 'modprobe apple_sep keystore_only="$mode"' "$here/initrd/aurora-sep-initrd-load"; then pass "loader asks for the key-store-only phase"; else fail "loader params"; fi
 if grep -q 'xart_writes\|provision_keybag' "$here/initrd/aurora-sep-initrd-load"; then fail "loader must not pass write options"; else pass "loader passes no write options"; fi
 
+# Both builders carry the internal-controller rule; the loader must wait for
+# coldplug before probing and still try modprobe when the bounded wait expires.
+for log in "$T/d.log" "$T/m.log"; do
+    if grep -qF 'file /usr/lib/udev/rules.d/64-aurora-sep-store.rules' "$log"; then
+        pass "builder includes the SEP store readiness rule"
+    else
+        fail "missing SEP store readiness rule"
+    fi
+done
+
 # The loader never fails the boot, with or without a working modprobe.
 mkdir -p "$T/lbin"
 printf '#!/bin/sh\necho "$*" >>"%s/modprobe.calls"\nexit 1\n' "$T" >"$T/lbin/modprobe"; chmod +x "$T/lbin/modprobe"
 printf '#!/bin/sh\nprintf "%%s\\n" "$FAKE_PARMS"\n' >"$T/lbin/modinfo"; chmod +x "$T/lbin/modinfo"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >"%s/wait.calls"\nexit "${FAKE_WAIT_RC:-0}"\n' "$T" >"$T/lbin/udevadm"; chmod +x "$T/lbin/udevadm"
 if [ -e /sys/module/apple_sep ]; then
 	echo "SKIP loader checks: apple_sep is loaded on this machine"
 else
 	if FAKE_PARMS=$PARMS_NEW PATH="$T/lbin:$PATH" sh "$here/initrd/aurora-sep-initrd-load" 2>/dev/null; then pass "loader exits 0 when modprobe fails"; else fail "loader exit status"; fi
 	if grep -qx 'apple_sep keystore_only=1' "$T/modprobe.calls"; then pass "loader modprobes with keystore_only=1"; else fail "loader modprobe call"; fi
+	if grep -qx 'wait --timeout=10 /dev/disk/by-id/aurora-sep-store' "$T/wait.calls"; then pass "loader waits for the internal partition"; else fail "device wait"; fi
+	rm -f "$T/modprobe.calls"
+	FAKE_WAIT_RC=1 FAKE_PARMS=$PARMS_NEW PATH="$T/lbin:$PATH" sh "$here/initrd/aurora-sep-initrd-load" 2>/dev/null
+	if grep -qx 'apple_sep keystore_only=1' "$T/modprobe.calls"; then pass "loader still tries the driver after timeout"; else fail "timeout fallback"; fi
 	rm -f "$T/modprobe.calls"
 	printf 'AURORA_SEP_KEYSTORE_ONLY=2\n' >"$T/initrd.conf"
 	AURORA_SEP_INITRD_CONF=$T/initrd.conf FAKE_PARMS=$PARMS_BAGS PATH="$T/lbin:$PATH" sh "$here/initrd/aurora-sep-initrd-load" 2>/dev/null
