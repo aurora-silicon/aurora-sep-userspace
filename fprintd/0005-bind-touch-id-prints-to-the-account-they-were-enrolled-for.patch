@@ -21,9 +21,13 @@ user's prints also removes those an earlier account left. Prints stored
 before records existed are adopted, all together, by the account that holds
 their username when a record is first needed.
 
+Record whether the account name and uid occur together in /etc/passwd
+when creating the instance, so cleanup can distinguish local removals
+from an unavailable account provider.
+
 Signed-off-by: Dj <43033058+DjDeveloperr@users.noreply.github.com>
 ---
- src/account_binding.c | 266 ++++++++++++++++++++++++++++++++++++++++++
+ src/account_binding.c | 296 ++++++++++++++++++++++++++++++++++++++++++
  src/account_binding.h |  32 +++++
  src/device.c          |  46 +++++++-
  src/file_storage.c    |  53 +++++++++
@@ -31,16 +35,16 @@ Signed-off-by: Dj <43033058+DjDeveloperr@users.noreply.github.com>
  src/main.c            |   5 +
  src/meson.build       |   2 +
  src/storage.h         |   6 +
- 8 files changed, 411 insertions(+), 3 deletions(-)
+ 8 files changed, 441 insertions(+), 3 deletions(-)
  create mode 100644 src/account_binding.c
  create mode 100644 src/account_binding.h
 
 diff --git a/src/account_binding.c b/src/account_binding.c
 new file mode 100644
-index 0000000..19179ed
+index 0000000..839780a
 --- /dev/null
 +++ b/src/account_binding.c
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,296 @@
 +/*
 + * Bind stored prints to the account they were enrolled for
 + *
@@ -66,6 +70,7 @@ index 0000000..19179ed
 +
 +#include <errno.h>
 +#include <pwd.h>
++#include <stdio.h>
 +#include <string.h>
 +#include <sys/types.h>
 +
@@ -74,6 +79,7 @@ index 0000000..19179ed
 +#define GROUP_ACCOUNT "Account"
 +#define GROUP_PRINTS "Prints"
 +#define KEY_UID "UID"
++#define KEY_LOCAL "Local"
 +#define KEY_INSTANCE "Instance"
 +
 +G_STATIC_ASSERT (sizeof (uid_t) <= sizeof (guint32));
@@ -150,13 +156,38 @@ index 0000000..19179ed
 +  return g_file_set_contents (path, data, length, error);
 +}
 +
++/* A later NSS miss cannot tell cleanup whether an account was removed.
++ * Remember positive evidence for this instance while we know its uid. */
++static gboolean
++account_is_local (const char *username, guint32 uid)
++{
++  FILE *file = fopen ("/etc/passwd", "re");
++  struct passwd account, *found;
++  char buffer[16384];
++  gboolean local = FALSE;
++
++  if (file == NULL)
++    return FALSE;
++
++  while (fgetpwent_r (file, &account, buffer, sizeof (buffer), &found) == 0 && found)
++    if (g_str_equal (found->pw_name, username))
++      {
++        local = found->pw_uid == uid;
++        break;
++      }
++
++  fclose (file);
++  return local;
++}
++
 +static GKeyFile *
-+record_new (guint32 uid)
++record_new (const char *username, guint32 uid)
 +{
 +  GKeyFile *record = g_key_file_new ();
 +  g_autofree char *instance = g_uuid_string_random ();
 +
 +  g_key_file_set_uint64 (record, GROUP_ACCOUNT, KEY_UID, uid);
++  g_key_file_set_boolean (record, GROUP_ACCOUNT, KEY_LOCAL, account_is_local (username, uid));
 +  g_key_file_set_string (record, GROUP_ACCOUNT, KEY_INSTANCE, instance);
 +  return record;
 +}
@@ -171,9 +202,12 @@ index 0000000..19179ed
 +/* A first record for an account whose prints were stored before records
 + * existed: every print of the driver stored under the username is its own. */
 +static GKeyFile *
-+record_adopt (const char *base_store, guint32 uid, const char *driver)
++record_adopt (const char *base_store,
++              const char *username,
++              guint32     uid,
++              const char *driver)
 +{
-+  g_autoptr(GKeyFile) record = record_new (uid);
++  g_autoptr(GKeyFile) record = record_new (username, uid);
 +  g_autofree char *instance = g_key_file_get_string (record, GROUP_ACCOUNT, KEY_INSTANCE, NULL);
 +  g_autofree char *driver_dir = g_build_filename (base_store, driver, NULL);
 +  g_autoptr(GDir) devices = g_dir_open (driver_dir, 0, NULL);
@@ -237,7 +271,7 @@ index 0000000..19179ed
 +
 +  record = record_load (base_store, &missing);
 +  if (record == NULL && missing)
-+    record = record_adopt (base_store, uid, driver);
++    record = record_adopt (base_store, username, uid, driver);
 +  if (record != NULL)
 +    instance = record_instance_for (record, uid);
 +  if (instance == NULL)
@@ -246,7 +280,7 @@ index 0000000..19179ed
 +       * this account starts a new instance, and none of the stored prints
 +       * belong to it. */
 +      g_clear_pointer (&record, g_key_file_unref);
-+      record = record_new (uid);
++      record = record_new (username, uid);
 +      instance = g_key_file_get_string (record, GROUP_ACCOUNT, KEY_INSTANCE, NULL);
 +    }
 +
@@ -276,7 +310,7 @@ index 0000000..19179ed
 +    {
 +      g_autoptr(GError) error = NULL;
 +
-+      record = record_adopt (base_store, uid, driver);
++      record = record_adopt (base_store, username, uid, driver);
 +      if (!record_save (base_store, record, &error))
 +        g_warning ("Could not record the account of %s's prints: %s", username, error->message);
 +    }

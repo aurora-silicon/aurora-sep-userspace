@@ -5,7 +5,8 @@ Documentation=file:///usr/libexec/aurora-touchid-accounts
 # fprintd keeps a removed account's prints under its username, where an
 # account created later with the same name would find them. Started by
 # aurora-touchid-accounts.path whenever /etc/passwd changes, and at boot.
-After=dbus.service
+# Order after providers participating in boot without starting disabled ones.
+After=dbus.service nss-user-lookup.target systemd-homed.service
 ConditionDirectoryNotEmpty=/var/lib/fprint
 CollectMode=inactive-or-failed
 
