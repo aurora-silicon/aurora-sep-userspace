@@ -39,9 +39,25 @@ fake_getpwnam_r (const char *name, struct passwd *entry, char *buffer,
   return 0;
 }
 
+/* NSS and the local file need not describe the same account. */
+static gboolean passwd_unavailable;
+
+static FILE *
+local_passwd (const char *path, const char *mode)
+{
+  static char users[] = "root:x:0:0::/:/bin/sh\nalice:x:1001:1001::/:/bin/sh\n";
+
+  assert (strcmp (path, "/etc/passwd") == 0);
+  if (passwd_unavailable)
+    return NULL;
+  return fmemopen (users, strlen (users), "r");
+}
+
+#define fopen local_passwd
 #define getpwnam_r fake_getpwnam_r
 #include "account_binding.c"
 #undef getpwnam_r
+#undef fopen
 
 #define DRIVER "apple-sep"
 #define KEY7 "apple-sep/serial/7"
@@ -93,6 +109,15 @@ record_contents (void)
 }
 
 static void
+check_local (gboolean expected)
+{
+  g_autofree char *contents = record_contents ();
+
+  assert (contents != NULL);
+  assert (strstr (contents, expected ? "\nLocal=true\n" : "\nLocal=false\n"));
+}
+
+static void
 rewrite_record (const char *from, const char *to)
 {
   g_autofree char *path = g_build_filename (base, ACCOUNT_BINDING_RECORD, NULL);
@@ -122,6 +147,7 @@ main (int argc, char **argv)
   reset ();
   account ("alice", 1001);
   assert (bind (KEY7));
+  check_local (TRUE);
   assert (bound (KEY7));
 
   /* Another account named alice, with another uid, does not get it, and its
@@ -129,10 +155,21 @@ main (int argc, char **argv)
   account ("alice", 1002);
   assert (!bound (KEY7));
   assert (bind (KEY8));
+  check_local (FALSE);
   assert (bound (KEY8));
   assert (!bound (KEY7));
   account ("alice", 1001);
   assert (!bound (KEY8));
+
+  /* A failed local read supplies no evidence. Another enrolment on the
+   * same instance must not retrospectively change its source. */
+  reset ();
+  passwd_unavailable = TRUE;
+  assert (bind (KEY7));
+  check_local (FALSE);
+  passwd_unavailable = FALSE;
+  assert (bind (KEY8));
+  check_local (FALSE);
 
   /* No account of that name: nothing is bound, and nothing can be bound. */
   account (NULL, 0);
@@ -167,6 +204,7 @@ main (int argc, char **argv)
   store_print (KEY8);
   store_print ("apple-sep/serial/notes");
   assert (bound (KEY7));
+  check_local (TRUE);
   assert (bound (KEY8));
   assert (!bound ("apple-sep/serial/notes"));
   account ("alice", 1002);

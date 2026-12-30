@@ -58,18 +58,25 @@ then tells the user to use the password and returns at once.
 fake passwd lookup and covers missing entries, lookup errors, invalid uid and
 name mismatch without a device operation.
 
-Touch ID prints belong to the account they were enrolled for, not just to its
-username. `fprintd/0005-bind-touch-id-prints-to-the-account-they-were-enrolled-for.patch`
-keeps `/var/lib/fprint/<user>/account`, which records the account's uid, an
-instance GUID and the instance each print was enrolled under. A print verifies
-and is listed only while the username's account has that uid and the print
-carries that instance, so an account created later under a removed account's
-name never gets its prints. `aurora-touchid-accounts`, run by
-`aurora-touchid-accounts.path` whenever `/etc/passwd` changes and at boot,
-deletes the fingerprints of removed or re-created accounts through
-`fprintd-delete`. Prints it cannot delete get an invalidated record and never
-verify again. Prints from before this change are adopted, once, by the account
-that holds their username.
+Touch ID prints belong to the account they were enrolled for.
+`fprintd/0005-bind-touch-id-prints-to-the-account-they-were-enrolled-for.patch`
+keeps the account's uid, an instance GUID and the instance of each print in
+`/var/lib/fprint/<user>/account`. Only prints matching the current uid and
+instance can verify or appear in the list. An account adopts older prints
+without a record the first time it needs one.
+
+When fprintd creates an instance, it records `Local=true` only if the name
+and uid match an entry in `/etc/passwd`. At boot and on changes to that file,
+`aurora-touchid-accounts` deletes those local prints through `fprintd-delete`
+if the name disappears or the uid changes. If deletion fails, it invalidates
+the binding and retries on the next run.
+
+An NSS lookup cannot distinguish a removed account from an unavailable
+provider. Cleanup leaves non-local prints alone. For older prints with no
+source recorded, it only acts when `nsswitch.conf` specifies `passwd: files`
+alone. For accounts outside automatic cleanup, run `fprintd-delete USER`
+before removing the account. This frees its slot and prevents a later
+account with the same name and uid from inheriting the old binding.
 
 The enclave holds three fingerprints for all accounts together.
 `fprintd/0006-let-an-account-enrol-one-touch-id-finger-without-an-administrator.patch`

@@ -1,6 +1,6 @@
 Name:		fprintd
 Version:	1.94.5
-Release:	99%{?dist}.aurora5
+Release:	99%{?dist}.aurora6
 Summary:	D-Bus service for Fingerprint reader access
 
 # man page is GFDL-1.1-or-later
@@ -25,6 +25,8 @@ BuildRequires:	meson
 BuildRequires:	gcc
 BuildRequires:	gcc-c++
 BuildRequires:	git
+BuildRequires:	gawk
+BuildRequires:	glibc-common
 BuildRequires:	pam-devel
 BuildRequires:	libfprint-devel >= 1.94.0
 BuildRequires:	polkit-devel
@@ -40,6 +42,7 @@ BuildRequires:	systemd-rpm-macros
 # test_account_binding.py compiles account_binding.c against GLib
 BuildRequires:	pkgconfig(glib-2.0)
 Provides:	fprintd(aurora-sep) = 1
+Requires:	/usr/bin/awk
 Requires:	libfprint(aurora-sep) >= 5
 Requires:	libfprint(aurora-sep-lockout)
 # FP_DEVICE_ERROR_PASSWORD_REQUIRED{,_AFTER_BOOT} (0003)
@@ -169,6 +172,10 @@ fi
 %{_datadir}/dbus-1/interfaces/net.reactivated.Fprint.Manager.xml
 
 %changelog
+* Wed Dec 30 2026 DjDeveloperr <hey@djdev.me> - 1.94.5-99.aurora6
+- Record local Touch ID account bindings and preserve fingerprints when
+  account providers are unavailable.
+
 * Thu Nov 26 2026 Dj <43033058+DjDeveloperr@users.noreply.github.com> - 1.94.5-99.aurora5
 - Bind Touch ID prints to the account they were enrolled for (uid and an
   instance GUID), so an account created later with the same username does

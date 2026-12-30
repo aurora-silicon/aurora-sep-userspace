@@ -1,21 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Delete the fingerprints of accounts that no longer exist.
-#
-# fprintd stores prints under a username, and for Touch ID it records next to
-# them the uid and instance of the account they belong to. Removing an account
-# leaves both behind, and so does re-creating it. Run whenever /etc/passwd
-# changes (aurora-touchid-accounts.path) and at boot, this deletes through
-# fprintd the prints of every username whose account is gone, or whose
-# account now has another uid than the one recorded.
-#
-# When fprintd cannot delete them (the reader is unavailable, or the enclave
-# refuses), the record gets a new instance and no uid, so that the prints
-# never verify again; the next run tries again.
-#
-# Only a username that the passwd database does not know at all (getent
-# status 2) counts as gone: a lookup that fails otherwise deletes nothing.
+# Clean up removed local accounts at boot and on /etc/passwd changes.
+# getent passwd exits 2 for both a missing user and an unavailable source.
+# Even a successful lookup can be a different provider's fallback account.
+# Only compare a local binding with the local file, never with an NSS result.
 
 set -u
 
@@ -23,12 +12,62 @@ storage=${STATE_DIRECTORY:-/var/lib/fprint}
 storage=${storage%%:*}
 status=0
 
+# Older records and prints without a record have no source information.
+# Only a single, explicit "passwd: files" makes the local file authoritative.
+files_only() {
+	awk '
+		{ sub(/#.*/, "") }
+		tolower($0) ~ /^[[:space:]]*passwd[[:space:]]*:/ {
+			count++
+			if ($0 ~ /^[[:space:]]*passwd:[[:space:]]*files[[:space:]]*$/)
+				files = 1
+		}
+		END { if (count != 1 || !files) exit 1 }
+	' /etc/nsswitch.conf
+}
+
+# Return an empty uid for an absent name only after reading a usable file.
+# Do not treat an empty, malformed or unreadable passwd file as mass removal.
+local_uid() {
+	name="$1" awk -F: '
+		/^[[:space:]]*(#|$)/ { next }
+		NF != 7 || $1 == "" || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ { exit 1 }
+		$3 >= 4294967295 || $4 >= 4294967295 { exit 1 }
+		$1 == "root" && $3 == 0 { root = 1 }
+		"x" $1 == "x" ENVIRON["name"] {
+			if (seen++) exit 1
+			printf "%.0f\n", $3
+		}
+		END { if (!root) exit 1 }
+	' /etc/passwd
+}
+
+# Read both values from the same record. A blank UID marks an earlier
+# failed deletion, which must be retried even if the name is in use again.
+binding() {
+	awk -F= '
+		/^\[/ { account = ($0 == "[Account]"); next }
+		account && $1 == "UID" {
+			if (uids++ || $0 !~ /^UID=[0-9]*$/) exit 1
+			uid = $2
+		}
+		account && $1 == "Local" {
+			if (sources++ || $0 !~ /^Local=(true|false)$/) exit 1
+			source = $2
+		}
+		END {
+			if (!uids) exit 1
+			print source ":" uid
+		}
+	' "$1"
+}
+
 invalidate() {
 	# $1: the account's storage directory. Keep the prints, bind them to
 	# nothing: no uid, and an instance no print was enrolled under.
 	instance=$(cat /proc/sys/kernel/random/uuid) || return 1
 	tmp=$(mktemp "$1/.account.XXXXXX") || return 1
-	printf '[Account]\nUID=\nInstance=%s\n' "$instance" >"$tmp" &&
+	printf '[Account]\nUID=\nLocal=true\nInstance=%s\n' "$instance" >"$tmp" &&
 		chmod 600 "$tmp" && mv -f "$tmp" "$1/account" ||
 		{ rm -f "$tmp"; return 1; }
 }
@@ -39,22 +78,24 @@ for dir in "$storage"/*/; do
 	user=${dir##*/}
 	record="$dir/account"
 
-	entry=$(getent passwd "$user")
-	lookup=$?
-	if [ "$lookup" -ne 0 ] && [ "$lookup" -ne 2 ]; then
-		echo "Keeping the prints of $user: looking up the account failed ($lookup)" >&2
-		continue
+	owner=legacy
+	if [ -e "$record" ]; then
+		owner=$(binding "$record") || continue
 	fi
-	current=
-	[ "$lookup" -eq 0 ] && current=$(printf '%s\n' "$entry" | cut -d: -f3)
+	case "$owner" in
+		true:*) ;;
+		false:*) continue ;;
+		*) files_only || continue ;;
+	esac
 
-	if [ -f "$record" ]; then
-		recorded=$(sed -n 's/^UID=//p' "$record" | head -n 1)
-		[ -n "$current" ] && [ "$current" = "$recorded" ] && continue
-	else
-		# Prints from before records existed: the account that holds the
-		# name now adopts them, so only a vanished account loses them.
-		[ -n "$current" ] && continue
+	current=$(local_uid "$user") || {
+		echo "Keeping the prints of $user: cannot read a valid /etc/passwd" >&2
+		continue
+	}
+	if [ -n "$current" ]; then
+		# A live account can still adopt prints from before records existed.
+		[ "$owner" = legacy ] && continue
+		[ "$current" = "${owner#*:}" ] && continue
 	fi
 
 	if fprintd-delete "$user" >/dev/null 2>&1; then
