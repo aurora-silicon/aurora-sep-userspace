@@ -633,6 +633,17 @@ class ResidentStoreTest(unittest.TestCase):
                 self.assertRaises(OSError, self.put, cred_id, name="new")
             self.assertEqual(self.stored(), [(b"1", "old")])
 
+    def test_a_partial_write_is_finished_or_keeps_the_old_passkey(self):
+        write = os.write
+        self.put(b"1")
+        with unittest.mock.patch.object(creds.os, "write", lambda fd, data: write(fd, data[:7])):
+            self.assertTrue(self.put(b"1", name="new"))
+        self.assertEqual(self.stored(), [(b"1", "new")])
+        full = [7, OSError(28, "full")]
+        with unittest.mock.patch.object(creds.os, "write", side_effect=full):
+            self.assertRaises(OSError, self.put, b"2", name="newer")
+        self.assertEqual(self.stored(), [(b"1", "new")])
+
     def test_one_passkey_per_account_also_in_a_full_store(self):
         self.put(b"1")
         self.put(b"2", user=b"other")

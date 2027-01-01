@@ -58,7 +58,10 @@ def atomic_write(path, data, mode=0o600):
     tmp = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, mode)
     try:
-        os.write(fd, data)
+        # A nearly full disk may take only a part, without an error.
+        left = memoryview(data)
+        while left:
+            left = left[os.write(fd, left):]
         os.fsync(fd)
     finally:
         os.close(fd)
