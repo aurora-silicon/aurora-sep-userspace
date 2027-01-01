@@ -235,14 +235,18 @@ class ResidentStore:
 
     def put(self, record):
         """Store record, replacing one for the same RP and user ID."""
-        for old in self.for_rp(record["rpIdHash"]):
-            if old.get("userId") == record["userId"]:
-                self.delete(old["credId"])
-        if self.count() >= self.max_count:
+        olds = [r["credId"] for r in self.for_rp(record["rpIdHash"])
+                if r.get("userId") == record["userId"]]
+        if self.count() - len(olds) >= self.max_count:
             return False
         record.setdefault("created", time.time_ns())
+        # The old one goes last: a full disk or a power cut must not leave the
+        # account without a passkey.
         atomic_write(os.path.join(self.dir, self._name(record["credId"])),
                      self.vault.seal_record(record))
+        for cred_id in olds:
+            if cred_id != record["credId"]:
+                self.delete(cred_id)
         return True
 
     def delete(self, cred_id):

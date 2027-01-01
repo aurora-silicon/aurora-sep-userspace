@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -607,6 +608,38 @@ class Ctap2Test(unittest.TestCase):
         self.rig.make(rk=True)
         for d in ("resident", "handles"):
             self.assertEqual(os.stat(os.path.join(self.rig.state, d)).st_mode & 0o077, 0)
+
+
+class ResidentStoreTest(unittest.TestCase):
+    RP = hashlib.sha256(b"example.org").digest()
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = creds.ResidentStore(creds.Vault(self.dir.name, bytes(64)), self.dir.name,
+                                         max_count=2)
+
+    def put(self, cred_id, user=b"u", name="old"):
+        return self.store.put({"rpId": "example.org", "rpIdHash": self.RP, "userId": user,
+                               "userName": name, "credId": cred_id, "pub": b"", "credProtect": 1})
+
+    def stored(self):
+        return sorted((r["credId"], r["userName"]) for r in self.store.for_rp(self.RP))
+
+    def test_a_failed_write_keeps_the_old_passkey(self):
+        self.put(b"1")
+        for cred_id in (b"1", b"2"):    # a new name for it, and a new passkey instead of it
+            with unittest.mock.patch.object(creds, "atomic_write", side_effect=OSError(28, "full")):
+                self.assertRaises(OSError, self.put, cred_id, name="new")
+            self.assertEqual(self.stored(), [(b"1", "old")])
+
+    def test_one_passkey_per_account_also_in_a_full_store(self):
+        self.put(b"1")
+        self.put(b"2", user=b"other")
+        self.assertFalse(self.put(b"3", user=b"third"))
+        self.assertTrue(self.put(b"1", name="new"))
+        self.assertTrue(self.put(b"4", name="newer"))
+        self.assertEqual(self.stored(), [(b"2", "old"), (b"4", "newer")])
 
 
 class LegacyTest(unittest.TestCase):
