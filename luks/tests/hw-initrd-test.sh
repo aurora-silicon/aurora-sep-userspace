@@ -70,7 +70,7 @@ EOF
 	ln -s ../aurora-sep-test.service "$W/inc/etc/systemd/system/initrd.target.wants/aurora-sep-test.service"
 
 	kver=$(uname -r)
-	dracut -f --add aurora-sep --install "losetup" --include "$W/inc" / \
+	aurora_sep_machine_unlock=yes dracut -f --add aurora-sep --install "losetup" --include "$W/inc" / \
 		"/boot/initramfs-$ID.img" "$kver"
 	chmod 600 "/boot/initramfs-$ID.img"
 	lsinitrd "/boot/initramfs-$ID.img" | grep -E 'apple_sep|aurora-sep|keybag|refkey|vol.img' >"$W/lsinitrd.txt"
