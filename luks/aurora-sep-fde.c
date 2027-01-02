@@ -62,6 +62,7 @@
 #include <json-c/json.h>
 #include <libcryptsetup.h>
 
+#include "fde-lock.h"
 #include "fde-owner.h"
 #include "sep-fde.h"
 #include "sep-seal.h"
@@ -400,6 +401,8 @@ out:
 	return r;
 }
 
+#define FDE_ERR_PARTIAL 1000
+
 static const char *errname(int r)
 {
 	switch (r) {
@@ -416,6 +419,10 @@ static const char *errname(int r)
 	case -ENOSPC: return "the volume's LUKS2 metadata area is full; each password token takes about "
 			     "3 KB, so volumes for several users need a larger area "
 			     "(cryptsetup luksFormat --luks2-metadata-size 256k)";
+	case -ETIMEDOUT: return "timed out waiting for lock (another aurora-sep process may be running "
+				"or waiting at a password prompt)";
+	case -EDEADLK: return "lock ordering conflict";
+	case -EMFILE: return "too many volumes to lock at once";
 	default: return strerror(-r);
 	}
 }
@@ -490,7 +497,7 @@ static int cmd_enroll_user(struct crypt_device *cd, const struct opts *o)
 	char existing[SECRET_MAX], pw[SECRET_MAX];
 	size_t elen = 0, plen = 0;
 	struct fde_user u;
-	int owner, ks, r;
+	int owner, ks = -1, r;
 
 	r = target_user(o, &u);
 	if (r)
@@ -502,18 +509,20 @@ static int cmd_enroll_user(struct crypt_device *cd, const struct opts *o)
 	if (!r)
 		r = get_secret(o->password_file, "Password: ", 1, pw, &plen);
 	if (!r) {
-		ks = fde_add_user(cd, &o->conf, existing, elen, &u, pw, plen, owner, o->label);
-		r = ks < 0 ? ks : 0;
+		r = fde_add_user(cd, &o->conf, existing, elen, &u, pw, plen, owner, o->label, &ks);
+		if (r >= 0)
+			r = 0;
 	}
 	sep_wipe(existing, sizeof(existing));
 	sep_wipe(pw, sizeof(pw));
-	if (r) {
-		fprintf(stderr, "aurora-sep-fde: enrolment failed (%s)\n",
-			r == -EINVAL ? "the password is empty, too long or shaped like a recovery key" : errname(r));
-		return r;
-	}
-	if (u.name[0] && fde_volumes_add(&o->conf, o->device))
+	if (ks >= 0 && u.name[0] && fde_volumes_add(&o->conf, o->device))
 		fprintf(stderr, "aurora-sep-fde: could not register %s in %s\n", o->device, o->conf.volumes_file);
+	if (r) {
+		if (ks < 0)
+			fprintf(stderr, "aurora-sep-fde: enrolment failed (%s)\n",
+				r == -EINVAL ? "the password is empty, too long or shaped like a recovery key" : errname(r));
+		return ks >= 0 ? -FDE_ERR_PARTIAL : r;
+	}
 	if (!o->quiet)
 		printf("enrolled: keyslot %d, %s%s, bag uid %u, %s\n", ks, u.name[0] ? "user " : "password",
 		       u.name, u.bag_uid, owner ? "volume owner" : "unlock only");
@@ -526,7 +535,7 @@ static int cmd_add_user(struct crypt_device *cd, const struct opts *o)
 	char existing[SEP_FDE_PASS_LEN + 1], pw[SECRET_MAX], prompt[160];
 	struct fde_user u, auth;
 	size_t plen = 0;
-	int owner, ks, r;
+	int owner, ks = -1, r;
 
 	r = target_user(o, &u);
 	if (r)
@@ -539,19 +548,21 @@ static int cmd_add_user(struct crypt_device *cd, const struct opts *o)
 	r = get_secret(o->password_file, prompt, 0, pw, &plen);
 	if (!r) {
 		sep_hex_encode(secret, SEP_FDE_SECRET_BYTES, existing, sizeof(existing));
-		ks = fde_add_user(cd, &o->conf, existing, SEP_FDE_PASS_LEN, &u, pw, plen, owner, o->label);
-		r = ks < 0 ? ks : 0;
+		r = fde_add_user(cd, &o->conf, existing, SEP_FDE_PASS_LEN, &u, pw, plen, owner, o->label, &ks);
+		if (r >= 0)
+			r = 0;
 	}
 	sep_wipe(secret, sizeof(secret));
 	sep_wipe(existing, sizeof(existing));
 	sep_wipe(pw, sizeof(pw));
+	if (ks >= 0 && u.name[0] && fde_volumes_add(&o->conf, o->device))
+		fprintf(stderr, "aurora-sep-fde: could not register %s in %s\n", o->device, o->conf.volumes_file);
 	if (r) {
-		fprintf(stderr, "aurora-sep-fde: adding %s failed (%s)\n", u.name,
-			r == -EINVAL ? "the password is empty, too long or shaped like a recovery key" : errname(r));
-		return r;
+		if (ks < 0)
+			fprintf(stderr, "aurora-sep-fde: adding %s failed (%s)\n", u.name,
+				r == -EINVAL ? "the password is empty, too long or shaped like a recovery key" : errname(r));
+		return ks >= 0 ? -FDE_ERR_PARTIAL : r;
 	}
-	if (u.name[0])
-		fde_volumes_add(&o->conf, o->device);
 	if (!o->quiet)
 		printf("added %s: keyslot %d, bag uid %u, %s (authorized by %s)\n", u.name, ks, u.bag_uid,
 		       owner ? "volume owner" : "unlock only", auth.name);
@@ -628,7 +639,7 @@ static int cmd_change(const struct opts *o)
 	char old[SECRET_MAX], nw[SECRET_MAX];
 	size_t olen = 0, nlen = 0;
 	struct fde_user u;
-	int up = 0, r;
+	int up = 0, partial = 0, r;
 
 	r = target_user(o, &u);
 	if (r)
@@ -637,9 +648,17 @@ static int cmd_change(const struct opts *o)
 	if (!r)
 		r = get_secret(o->new_file, "New password: ", 1, nw, &nlen);
 	if (!r)
-		r = fde_change_password(&o->conf, o->device, &u, old, olen, nw, nlen, &up);
+		r = fde_change_password(&o->conf, o->device, &u, old, olen, nw, nlen, &up, &partial);
 	sep_wipe(old, sizeof(old));
 	sep_wipe(nw, sizeof(nw));
+	if (r && partial) {
+		fprintf(stderr,
+			"aurora-sep-fde: password change for %s is incomplete "
+			"(updated %d volume(s), failed to update one or more volumes); "
+			"run 'aurora-sep-fde sync --user %s'\n",
+			u.name[0] ? u.name : "bag", up, u.name[0] ? u.name : "<user>");
+		return -FDE_ERR_PARTIAL;
+	}
 	if (r)
 		fprintf(stderr, "aurora-sep-fde: password change failed (%s)\n",
 			r == -EINVAL ? "the new password is empty, too long or shaped like a recovery key"
@@ -653,7 +672,8 @@ static int cmd_change(const struct opts *o)
 /*
  * PAM password-change hook (pam_aurora_sep_fde): the old and new passwords
  * arrive on stdin, each NUL-terminated. A user without tokens is not an
- * error. Exit 0 changed or nothing to do, 1 failed.
+ * error. Exit 0 changed or nothing to do, 1 failed before change,
+ * 3 timed out before change, 4 incomplete (bag changed, >= 1 volume failed).
  */
 static int read_nul(int fd, char *buf, size_t size, size_t *len)
 {
@@ -678,7 +698,7 @@ static int cmd_passwd_hook(const struct opts *o)
 	char old[SECRET_MAX], nw[SECRET_MAX];
 	size_t olen = 0, nlen = 0;
 	struct fde_user u;
-	int up = 0, r;
+	int up = 0, partial = 0, r;
 
 	r = target_user(o, &u);
 	if (r)
@@ -687,11 +707,19 @@ static int cmd_passwd_hook(const struct opts *o)
 	if (!r)
 		r = read_nul(0, nw, sizeof(nw), &nlen);
 	if (!r)
-		r = fde_change_password(&o->conf, NULL, &u, old, olen, nw, nlen, &up);
+		r = fde_change_password(&o->conf, NULL, &u, old, olen, nw, nlen, &up, &partial);
 	sep_wipe(old, sizeof(old));
 	sep_wipe(nw, sizeof(nw));
 	if (r == -ENOENT)
 		return 0;
+	if (r && partial) {
+		fprintf(stderr,
+			"aurora-sep-fde: disk password change for %s is incomplete "
+			"(updated %d volume(s), failed to update one or more volumes); "
+			"run 'aurora-sep-fde sync --user %s'\n",
+			u.name, up, u.name);
+		return -FDE_ERR_PARTIAL;
+	}
 	if (r)
 		fprintf(stderr, "aurora-sep-fde: the disk password of %s was not changed (%s)\n", u.name,
 			errname(r));
@@ -1325,6 +1353,27 @@ static int cmd_recovery(struct crypt_device *cd, struct opts *o)
 	return 0;
 }
 
+static int cmd_needs_bag_lock(const char *cmd)
+{
+	return !strcmp(cmd, "enroll") ||
+	       !strcmp(cmd, "add-user") ||
+	       !strcmp(cmd, "change-password") ||
+	       !strcmp(cmd, "reset-password") ||
+	       !strcmp(cmd, "passwd-hook") ||
+	       !strcmp(cmd, "sync");
+}
+
+static int cmd_mutates_volume(const char *cmd)
+{
+	return !strcmp(cmd, "enroll") ||
+	       !strcmp(cmd, "recovery") ||
+	       !strcmp(cmd, "add-user") ||
+	       !strcmp(cmd, "remove-user") ||
+	       !strcmp(cmd, "set-owner") ||
+	       !strcmp(cmd, "reset-password") ||
+	       !strcmp(cmd, "remove-passphrase");
+}
+
 int main(int argc, char **argv)
 {
 	static const struct option lo[] = {
@@ -1351,6 +1400,8 @@ int main(int argc, char **argv)
 	};
 	struct opts o = { .uid = -1, .owner = -1 };
 	struct crypt_device *cd = NULL;
+	struct fde_bag_lock block = { 0 };
+	struct fde_vol_lock vlock = { .slot = -1 };
 	int c, r, need_dev;
 
 	if (argc < 2)
@@ -1381,6 +1432,8 @@ int main(int argc, char **argv)
 		default: die_usage();
 		}
 	}
+	if (!strcmp(o.cmd, "passwd-hook"))
+		fde_set_lock_timeout_ms(FDE_LOCK_TIMEOUT_PASSWD_HOOK_MS);
 	r = fde_conf_load(&o.conf);
 	if (r)
 		fprintf(stderr, "aurora-sep-fde: cannot read the configuration (%s)\n", strerror(-r));
@@ -1402,24 +1455,74 @@ int main(int argc, char **argv)
 		o.device = argv[optind];
 	else if (optind != argc || need_dev)
 		die_usage();
-	if (o.device && strcmp(o.cmd, "change-password") && strcmp(o.cmd, "passwd-hook") &&
-	    strcmp(o.cmd, "sync")) {
-		r = load(&cd, o.device);
-		if (r < 0) {
-			fprintf(stderr, "aurora-sep-fde: %s is not a LUKS2 volume (%s)\n", o.device, strerror(-r));
-			return 1;
-		}
-	}
 	if (o.user && strcmp(o.cmd, "recovery")) {
 		struct fde_user u;
 
 		if (fde_user_lookup(&o.conf, o.user, &u)) {
 			fprintf(stderr, "aurora-sep-fde: no user '%s'\n", o.user);
-			if (cd)
-				crypt_free(cd);
 			return 1;
 		}
 		o.uid = u.bag_uid;
+	}
+	if (o.device && strcmp(o.cmd, "change-password") && strcmp(o.cmd, "passwd-hook") &&
+	    strcmp(o.cmd, "sync")) {
+		if (cmd_mutates_volume(o.cmd)) {
+			char locked_uuid[37], sdir_buf[4096];
+			const char *sdir, *cur_uuid;
+
+			r = fde_probe_luks_uuid(o.device, locked_uuid);
+			if (r < 0) {
+				fprintf(stderr, "aurora-sep-fde: %s is not a LUKS2 volume (%s)\n",
+					o.device, strerror(-r));
+				return 1;
+			}
+			sdir = fde_resolve_state_dir(sdir_buf, sizeof(sdir_buf));
+			if (cmd_needs_bag_lock(o.cmd)) {
+				r = fde_bag_lock_acquire(sdir, &block);
+				if (r < 0) {
+					fprintf(stderr,
+						"aurora-sep-fde: failed to acquire global bag lock before %s (%s%s)\n",
+						o.cmd, strerror(-r),
+						r == -ETIMEDOUT ? "; another aurora-sep process may be running or waiting at a password prompt" : "");
+					return r == -ETIMEDOUT ? FDE_EXIT_TIMEOUT : FDE_EXIT_ERROR;
+				}
+			}
+			r = fde_vol_lock_acquire(sdir, locked_uuid, &vlock);
+			if (r < 0) {
+				fprintf(stderr,
+					"aurora-sep-fde: failed to acquire exclusive volume lock for %s (%s%s)\n",
+					o.device, strerror(-r),
+					r == -ETIMEDOUT ? "; another aurora-sep process may be running or waiting at a password prompt" : "");
+				fde_bag_lock_release(&block);
+				return r == -ETIMEDOUT ? FDE_EXIT_TIMEOUT : FDE_EXIT_ERROR;
+			}
+			/* Load the LUKS2 header fresh AFTER acquiring the lock(s). */
+			r = load(&cd, o.device);
+			if (r < 0) {
+				fprintf(stderr, "aurora-sep-fde: %s is not a LUKS2 volume (%s)\n",
+					o.device, strerror(-r));
+				fde_vol_lock_release(&vlock);
+				fde_bag_lock_release(&block);
+				return 1;
+			}
+			cur_uuid = crypt_get_uuid(cd);
+			if (!cur_uuid || strcasecmp(cur_uuid, locked_uuid) != 0) {
+				fprintf(stderr,
+					"aurora-sep-fde: REFUSED: volume UUID changed while waiting for lock on %s\n",
+					o.device);
+				crypt_free(cd);
+				fde_vol_lock_release(&vlock);
+				fde_bag_lock_release(&block);
+				return 1;
+			}
+		} else {
+			r = load(&cd, o.device);
+			if (r < 0) {
+				fprintf(stderr, "aurora-sep-fde: %s is not a LUKS2 volume (%s)\n",
+					o.device, strerror(-r));
+				return 1;
+			}
+		}
 	}
 	if (!strcmp(o.cmd, "enroll"))
 		r = cmd_enroll_user(cd, &o);
@@ -1453,5 +1556,13 @@ int main(int argc, char **argv)
 		die_usage();
 	if (cd)
 		crypt_free(cd);
-	return r ? 1 : 0;
+	fde_vol_lock_release(&vlock);
+	fde_bag_lock_release(&block);
+	if (!r)
+		return FDE_EXIT_OK;
+	if (r == -ETIMEDOUT)
+		return FDE_EXIT_TIMEOUT;
+	if (r == -FDE_ERR_PARTIAL)
+		return FDE_EXIT_PARTIAL;
+	return FDE_EXIT_ERROR;
 }

@@ -36,6 +36,8 @@
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
 
+#include "fde-lock.h"
+
 #define HELPER_DEFAULT "/usr/libexec/aurora-sep-fde-passwd"
 
 extern char **environ;
@@ -73,10 +75,10 @@ static int run_helper(pam_handle_t *ph, const char *helper, const char *user, co
 				envp[n++] = *e;
 	envp[n] = NULL;
 	if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC))
-		return -1;
+		return FDE_EXIT_ERROR;
 	pid = fork();
 	if (pid < 0)
-		return -1;
+		return FDE_EXIT_ERROR;
 	if (pid == 0) {
 		dup2(in[0], 0);
 		dup2(out[1], 1);
@@ -107,9 +109,9 @@ static int run_helper(pam_handle_t *ph, const char *helper, const char *user, co
 		;
 	if (got && (debug || !WIFEXITED(status) || WEXITSTATUS(status)))
 		pam_syslog(ph, LOG_NOTICE, "%s", msg);
-	if (!WIFEXITED(status) || WEXITSTATUS(status))
-		return -1;
-	return 0;
+	if (!WIFEXITED(status))
+		return FDE_EXIT_ERROR;
+	return WEXITSTATUS(status);
 }
 
 PAM_EXTERN int pam_sm_chauthtok(pam_handle_t *ph, int flags, int argc, const char **argv)
@@ -156,9 +158,18 @@ PAM_EXTERN int pam_sm_chauthtok(pam_handle_t *ph, int flags, int argc, const cha
 		r = PAM_IGNORE;
 	} else if (access(helper, X_OK)) {
 		r = PAM_IGNORE;
-	} else if (run_helper(ph, helper, user, old, nw, debug)) {
-		pam_error(ph, "The disk password of %s could not be changed; it still opens with the "
-			  "old password.", user);
+	} else if ((r = run_helper(ph, helper, user, old, nw, debug)) != FDE_EXIT_OK) {
+		if (r == FDE_EXIT_TIMEOUT)
+			pam_error(ph, "The disk password of %s could not be changed: timed out "
+				  "waiting for another aurora-sep command to finish; it still "
+				  "opens with the old password.", user);
+		else if (r == FDE_EXIT_PARTIAL)
+			pam_error(ph, "The disk password change for %s is incomplete: some volumes "
+				  "may already use the new password while others could not be updated. "
+				  "Run: aurora-sep-fde sync --user %s", user, user);
+		else
+			pam_error(ph, "The disk password of %s could not be changed; it still opens with the "
+				  "old password.", user);
 		r = PAM_AUTHTOK_ERR;
 	} else {
 		r = PAM_SUCCESS;

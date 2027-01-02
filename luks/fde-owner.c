@@ -17,6 +17,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 
+#include "fde-lock.h"
 #include "fde-owner.h"
 #include "sep-seal.h"
 
@@ -255,32 +256,66 @@ static int same_volume(const char *a, const char *b)
 
 static int rewrite_volumes(const struct fde_conf *c, const char *add, const char *drop)
 {
-	char tmp[4200], name[PATH_MAX];
-	char **v = fde_volumes_list(c);
-	int found = 0, fd, r = 0;
+	char tmp[4200], lock_path[4200], name[PATH_MAX];
+	char **v = NULL;
+	int found = 0, fd = -1, lfd = -1, r = 0;
 	FILE *f;
 	char *dir = strdup(c->volumes_file), *slash;
+	const char *sync_dir = ".";
 
-	if (!v || !dir) {
-		free(dir);
-		fde_strv_free(v);
+	if (!dir)
 		return -ENOMEM;
-	}
 	slash = strrchr(dir, '/');
 	if (slash && slash != dir) {
 		*slash = '\0';
 		mkdir(dir, 0755);
+		sync_dir = dir;
+	} else if (slash == dir) {
+		sync_dir = "/";
 	}
-	free(dir);
+	if (snprintf(lock_path, sizeof(lock_path), "%s.lock", c->volumes_file) >= (int)sizeof(lock_path) ||
+	    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", c->volumes_file, (long)getpid()) >= (int)sizeof(tmp)) {
+		free(dir);
+		return -ENAMETOOLONG;
+	}
+	lfd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (lfd < 0) {
+		r = -errno;
+		free(dir);
+		return r;
+	}
+	r = fde_flock_wait(lfd, fde_get_lock_timeout_ms());
+	if (r < 0) {
+		close(lfd);
+		free(dir);
+		return r;
+	}
+	v = fde_volumes_list(c);
+	if (!v) {
+		close(lfd);
+		free(dir);
+		return -ENOMEM;
+	}
 	if (add && canonical(add, name, sizeof(name)))
 		snprintf(name, sizeof(name), "%s", add);
-	snprintf(tmp, sizeof(tmp), "%s.tmp", c->volumes_file);
 	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 	if (fd < 0) {
+		r = -errno;
 		fde_strv_free(v);
-		return -errno;
+		close(lfd);
+		free(dir);
+		return r;
 	}
 	f = fdopen(fd, "w");
+	if (!f) {
+		r = -errno;
+		close(fd);
+		unlink(tmp);
+		fde_strv_free(v);
+		close(lfd);
+		free(dir);
+		return r;
+	}
 	fputs("# Volumes with aurora-sep password tokens (aurora-sep-fde keeps this list).\n", f);
 	for (char **p = v; *p; p++) {
 		if (drop && same_volume(*p, drop))
@@ -293,12 +328,17 @@ static int rewrite_volumes(const struct fde_conf *c, const char *add, const char
 		fprintf(f, "%s\n", name);
 	if (fflush(f) || fsync(fileno(f)))
 		r = -EIO;
-	fclose(f);
+	if (fclose(f) != 0 && !r)
+		r = -errno;
 	fde_strv_free(v);
 	if (!r && rename(tmp, c->volumes_file))
 		r = -errno;
+	if (!r)
+		(void)fde_fsync_dir(sync_dir);
 	if (r)
 		unlink(tmp);
+	close(lfd);
+	free(dir);
 	return r;
 }
 
@@ -540,38 +580,117 @@ static int bag_prepare(const struct fde_conf *c, const char *dev, const struct f
 	return seen ? -EACCES : 0;
 }
 
+struct prop_vol {
+	const char *path;
+	char uuid[37];
+};
+
+static int cmp_prop_vol(const void *a, const void *b)
+{
+	const struct prop_vol *pa = a, *pb = b;
+	int c = strcmp(pa->uuid, pb->uuid);
+
+	return c ? c : strcmp(pa->path, pb->path);
+}
+
 /* Writes blob (bag bag_uid) into u's tokens of that bag on every registered
- * volume and on dev. */
+ * volume and on dev. Runs under the outermost global bag lock and visits
+ * volumes in canonical UUID order with one shared deadline, reloading each
+ * LUKS2 header fresh under its per-volume lock. Absent volumes are skipped
+ * before locking; a volume that probed fine but fails fde_load() under its
+ * lock is counted as failed. */
 static int bag_propagate(const struct fde_conf *c, const char *dev, const struct fde_user *u,
 			 uint32_t bag_uid, const uint8_t *blob, size_t len, int *updated,
 			 int *failed)
 {
 	char **v = fde_volumes_list(c);
-	char **all;
-	size_t n = 0;
+	struct prop_vol *vols;
+	struct fde_bag_lock block = { 0 };
+	char sdir_buf[4096];
+	const char *sdir = fde_resolve_state_dir(sdir_buf, sizeof(sdir_buf));
+	uint64_t deadline = fde_monotonic_ms() + (uint64_t)fde_get_lock_timeout_ms();
+	size_t n = 0, nv = 0;
+	int first_err = 0, r;
 
+	*updated = *failed = 0;
+	r = fde_bag_lock_acquire_until(sdir, deadline, &block);
+	if (r < 0) {
+		fde_strv_free(v);
+		fprintf(stderr, "aurora-sep-fde: failed to acquire global bag lock (%s)\n",
+			strerror(-r));
+		return r;
+	}
 	for (char **p = v; p && *p; p++)
 		n++;
-	all = calloc(n + 2, sizeof(char *));
-	if (!all) {
+	vols = calloc(n + 2, sizeof(*vols));
+	if (!vols) {
+		fde_bag_lock_release(&block);
 		fde_strv_free(v);
 		return -ENOMEM;
 	}
-	n = 0;
-	if (dev)
-		all[n++] = (char *)dev;
-	for (char **p = v; p && *p; p++)
-		if (!dev || !same_volume(*p, dev))
-			all[n++] = *p;
-	*updated = *failed = 0;
-	for (size_t i = 0; i < n; i++) {
-		struct crypt_device *cd;
-		struct fde_token t;
-		uint8_t *nb = NULL;
-		int tok;
+	if (dev && fde_probe_luks_uuid(dev, vols[nv].uuid) == 0) {
+		vols[nv].path = dev;
+		nv++;
+	}
+	for (char **p = v; p && *p; p++) {
+		int dup = 0;
 
-		if (fde_load(&cd, all[i]))
+		for (size_t j = 0; j < nv; j++) {
+			if (same_volume(*p, vols[j].path)) {
+				dup = 1;
+				break;
+			}
+		}
+		if (dup)
 			continue;
+		if (fde_probe_luks_uuid(*p, vols[nv].uuid) == 0) {
+			vols[nv].path = *p;
+			nv++;
+		}
+	}
+	if (nv > 1)
+		qsort(vols, nv, sizeof(*vols), cmp_prop_vol);
+
+	for (size_t i = 0; i < nv; i++) {
+		struct crypt_device *cd = NULL;
+		struct fde_token t;
+		struct fde_vol_lock vlock = { .slot = -1 };
+		const char *cur_u;
+		uint8_t *nb = NULL;
+		int tok = -1;
+
+		r = fde_vol_lock_acquire_until(sdir, vols[i].uuid, deadline, &vlock);
+		if (r < 0) {
+			(*failed)++;
+			if (!first_err)
+				first_err = r;
+			fprintf(stderr,
+				"aurora-sep-fde: could not lock volume %s (%s%s)\n",
+				vols[i].path, strerror(-r),
+				r == -ETIMEDOUT ? "; another aurora-sep process may be running or waiting at a prompt" : "");
+			continue;
+		}
+		r = fde_load(&cd, vols[i].path);
+		if (r < 0) {
+			(*failed)++;
+			if (!first_err)
+				first_err = r;
+			fprintf(stderr, "aurora-sep-fde: could not reload %s under lock (%s)\n",
+				vols[i].path, strerror(-r));
+			fde_vol_lock_release(&vlock);
+			continue;
+		}
+		cur_u = crypt_get_uuid(cd);
+		if (!cur_u || strcasecmp(cur_u, vols[i].uuid) != 0) {
+			(*failed)++;
+			if (!first_err)
+				first_err = -EIO;
+			fprintf(stderr, "aurora-sep-fde: volume UUID changed under lock for %s\n",
+				vols[i].path);
+			crypt_free(cd);
+			fde_vol_lock_release(&vlock);
+			continue;
+		}
 		tok = fde_find_user_token(cd, u, &t);
 		if (tok >= 0 && t.uid != bag_uid) {
 			/* another bag of u (made by a reset): not this one */
@@ -589,17 +708,21 @@ static int bag_propagate(const struct fde_conf *c, const char *dev, const struct
 				(*updated)++;
 			} else {
 				(*failed)++;
+				if (!first_err)
+					first_err = -EIO;
 				fprintf(stderr, "aurora-sep-fde: could not write the new key bag to %s\n",
-					all[i]);
+					vols[i].path);
 			}
 		}
 		if (tok >= 0)
 			fde_token_free(&t);
 		crypt_free(cd);
+		fde_vol_lock_release(&vlock);
 	}
-	free(all);
+	free(vols);
+	fde_bag_lock_release(&block);
 	fde_strv_free(v);
-	return *failed ? -EIO : 0;
+	return *failed ? (first_err ? first_err : -EIO) : 0;
 }
 
 static int add_slot_and_token(struct crypt_device *cd, const char *existing, size_t elen,
@@ -669,15 +792,17 @@ static int bag_create_fresh(const struct fde_user *u, const char *pw, size_t pw_
 
 int fde_add_user(struct crypt_device *cd, const struct fde_conf *c, const char *existing,
 		 size_t elen, const struct fde_user *u, const char *pw, size_t pw_len, int owner,
-		 const char *label)
+		 const char *label, int *keyslot_out)
 {
 	uint8_t secret[SEP_FDE_SECRET_BYTES];
 	struct fde_token t;
 	uint32_t bag_uid = 0;
-	int r, ks;
+	int r, ks, had_bag = 0;
 
 	char rk[SEP_FDE_RK_LEN + 1];
 
+	if (keyslot_out)
+		*keyslot_out = -1;
 	/* A password shaped like a recovery key goes only to recovery tokens
 	 * at the unlock prompt, so it could never open this token. */
 	if (!pw_len || pw_len > SEP_FDE_PASSWORD_MAX || fde_recovery_key_normalize(pw, pw_len, rk) == 0)
@@ -689,10 +814,12 @@ int fde_add_user(struct crypt_device *cd, const struct fde_conf *c, const char *
 	if (getrandom(secret, sizeof(secret), 0) != (ssize_t)sizeof(secret))
 		return -EIO;
 	r = u->name[0] ? bag_prepare(c, NULL, u, pw, pw_len, &bag_uid) : 0;
-	if (r == 1)
+	if (r == 1) {
+		had_bag = 1;
 		r = fde_enroll_in_bag(bag_uid, SEP_FDE_ROLE_USER, pw, pw_len, secret, &t);
-	else if (r == 0)
+	} else if (r == 0) {
 		r = bag_create_fresh(u, pw, pw_len, secret, &t);
+	}
 	if (r) {
 		if (bag_uid)
 			fde_bag_lock(bag_uid);
@@ -707,12 +834,22 @@ int fde_add_user(struct crypt_device *cd, const struct fde_conf *c, const char *
 	snprintf(t.label, sizeof(t.label), "%s", label ? label : u->name);
 	ks = add_slot_and_token(cd, existing, elen, secret, &t);
 	sep_wipe(secret, sizeof(secret));
-	if (ks >= 0 && u->name[0]) {
-		/* Keys made under the bag may change its wrapped form: keep every
-		 * volume of this user on the same bag. */
+	if (ks >= 0 && keyslot_out)
+		*keyslot_out = ks;
+	if (ks >= 0 && u->name[0] && had_bag) {
+		/* Keys made under an existing bag may change its wrapped form:
+		 * keep every volume of this user on the same bag. */
 		int up = 0, failed = 0;
 
-		bag_propagate(c, NULL, u, t.uid, t.bag, t.bag_len, &up, &failed);
+		r = bag_propagate(c, NULL, u, t.uid, t.bag, t.bag_len, &up, &failed);
+		if (r < 0) {
+			fprintf(stderr,
+				"aurora-sep-fde: added keyslot %d on this volume, but updating %s's key bag "
+				"on other registered volume(s) failed (%s); run 'aurora-sep-fde sync --user %s'\n",
+				ks, u->name, strerror(-r), u->name);
+			fde_token_free(&t);
+			return r;
+		}
 	}
 	fde_token_free(&t);
 	return ks;
@@ -737,39 +874,243 @@ int fde_remove_user(struct crypt_device *cd, const struct fde_user *u)
 	return 0;
 }
 
+struct chg_vol {
+	const char *path;
+	char uuid[37];
+	struct fde_vol_lock vlock;
+	struct crypt_device *cd;
+	struct fde_token tok_data;
+	int tok;
+};
+
+static int cmp_chg_vol(const void *a, const void *b)
+{
+	const struct chg_vol *pa = a, *pb = b;
+	int c = strcmp(pa->uuid, pb->uuid);
+
+	return c ? c : strcmp(pa->path, pb->path);
+}
+
+static int chg_vol_collect_one(const char *path, const struct fde_user *u,
+			       struct chg_vol *vols, size_t *nv)
+{
+	struct crypt_device *cd = NULL;
+	struct fde_token t;
+	char uuid[37];
+	int r;
+
+	for (size_t j = 0; j < *nv; j++)
+		if (same_volume(path, vols[j].path))
+			return 0;
+	/* Absent or non-LUKS2 entries in the registry stay skipped, as on main. */
+	if (fde_probe_luks_uuid(path, uuid) < 0)
+		return 0;
+	r = fde_load(&cd, path);
+	if (r < 0) {
+		fprintf(stderr, "aurora-sep-fde: could not load %s (%s)\n", path, strerror(-r));
+		return r;
+	}
+	if (fde_find_user_token(cd, u, &t) >= 0) {
+		fde_token_free(&t);
+		vols[*nv].path = path;
+		memcpy(vols[*nv].uuid, uuid, sizeof(uuid));
+		vols[*nv].vlock.slot = -1;
+		vols[*nv].cd = NULL;
+		vols[*nv].tok = -1;
+		(*nv)++;
+	}
+	crypt_free(cd);
+	return 0;
+}
+
 int fde_change_password(const struct fde_conf *c, const char *device, const struct fde_user *u,
 			const char *old_pw, size_t old_len, const char *new_pw, size_t new_len,
-			int *updated)
+			int *updated, int *partial)
 {
-	char rk[SEP_FDE_RK_LEN + 1];
+	char rk[SEP_FDE_RK_LEN + 1], sdir_buf[4096];
+	const char *sdir = fde_resolve_state_dir(sdir_buf, sizeof(sdir_buf));
+	struct fde_bag_lock block = { 0 };
+	struct chg_vol *vols = NULL;
+	char **v = NULL;
 	uint8_t *blob = NULL;
 	uint32_t bag_uid = 0;
-	size_t len = 0;
-	int r, failed = 0;
+	size_t len = 0, n = 0, nv = 0, distinct = 0;
+	uint64_t deadline;
+	int r, failed = 0, seen = 0, unlocked = 0;
 
 	*updated = 0;
+	if (partial)
+		*partial = 0;
 	if (!new_len || new_len > SEP_FDE_PASSWORD_MAX)
 		return -EINVAL;
 	if (fde_recovery_key_normalize(new_pw, new_len, rk) == 0)
 		return -EINVAL;	/* would be routed to recovery tokens at the prompt */
-	/* Find the bag the old password opens (the enclave checks it). */
-	r = bag_prepare(c, device, u, old_pw, old_len, &bag_uid);
-	if (r == 0)
-		return -ENOENT;
+
+	/* One total deadline across global bag lock + every target volume lock. */
+	deadline = fde_monotonic_ms() + (uint64_t)fde_get_lock_timeout_ms();
+
+	/* Serialize bag change/export + multi-volume updates globally so two
+	 * password changes can never interleave and write an older bag last. */
+	r = fde_bag_lock_acquire_until(sdir, deadline, &block);
 	if (r < 0)
-		return r == -ENODEV ? r : -EACCES;
+		return r;
+
+	v = fde_volumes_list(c);
+	for (char **p = v; p && *p; p++)
+		n++;
+	vols = calloc(n + 2, sizeof(*vols));
+	if (!vols) {
+		r = -ENOMEM;
+		goto out;
+	}
+	if (device) {
+		r = chg_vol_collect_one(device, u, vols, &nv);
+		if (r < 0)
+			goto out;
+	}
+	for (char **p = v; p && *p; p++) {
+		r = chg_vol_collect_one(*p, u, vols, &nv);
+		if (r < 0)
+			goto out;
+	}
+	if (nv == 0) {
+		r = -ENOENT;
+		goto out;
+	}
+	if (nv > 1)
+		qsort(vols, nv, sizeof(*vols), cmp_chg_vol);
+
+	/* Refuse before mutating anything if distinct target volumes exceed FDE_HELD_LOCKS_MAX. */
+	for (size_t i = 0; i < nv; i++) {
+		if (i == 0 || strcmp(vols[i].uuid, vols[i - 1].uuid) != 0)
+			distinct++;
+	}
+	if (distinct > FDE_HELD_LOCKS_MAX) {
+		fprintf(stderr,
+			"aurora-sep-fde: %zu volumes require locking for %s (limit %d); "
+			"no password change was made\n",
+			distinct, u->name[0] ? u->name : "this user", FDE_HELD_LOCKS_MAX);
+		r = -EMFILE;
+		goto out;
+	}
+
+	/* Acquire all target volume locks in canonical UUID order BEFORE fde_bag_change(). */
+	for (size_t i = 0; i < nv; i++) {
+		r = fde_vol_lock_acquire_until(sdir, vols[i].uuid, deadline, &vols[i].vlock);
+		if (r < 0) {
+			fprintf(stderr,
+				"aurora-sep-fde: could not lock volume %s (%s%s)\n",
+				vols[i].path, strerror(-r),
+				r == -ETIMEDOUT ? "; another aurora-sep process may be running or waiting at a prompt" : "");
+			goto out;
+		}
+	}
+
+	/* Reload every locked volume fresh under its lock and verify UUID before changing anything. */
+	for (size_t i = 0; i < nv; i++) {
+		const char *cur_u;
+
+		r = fde_load(&vols[i].cd, vols[i].path);
+		if (r < 0) {
+			fprintf(stderr, "aurora-sep-fde: could not reload %s under lock (%s)\n",
+				vols[i].path, strerror(-r));
+			goto out;
+		}
+		cur_u = crypt_get_uuid(vols[i].cd);
+		if (!cur_u || strcasecmp(cur_u, vols[i].uuid) != 0) {
+			fprintf(stderr, "aurora-sep-fde: volume UUID changed under lock for %s\n",
+				vols[i].path);
+			r = -EIO;
+			goto out;
+		}
+		vols[i].tok = fde_find_user_token(vols[i].cd, u, &vols[i].tok_data);
+	}
+
+	/* Find the bag the old password opens using only the fresh, locked headers. */
+	for (size_t i = 0; i < nv && !unlocked; i++) {
+		struct fde_state st;
+
+		if (vols[i].tok < 0)
+			continue;
+		if (fde_bag_state(vols[i].tok_data.uid, &st) < 0 &&
+		    fde_bag_import(vols[i].tok_data.uid, vols[i].tok_data.bag, vols[i].tok_data.bag_len))
+			continue;
+		seen = 1;
+		if (fde_bag_unlock(vols[i].tok_data.uid, old_pw, old_len) == 0) {
+			bag_uid = vols[i].tok_data.uid;
+			unlocked = 1;
+		}
+	}
+	if (!unlocked) {
+		r = seen ? -EACCES : -ENOENT;
+		goto out;
+	}
+
 	fde_bag_lock(bag_uid);
 	/* The enclave checks the old password again and re-wraps the bag;
-	 * sealed secrets and keyslots stay, so no data is at risk. */
+	 * every target volume is already locked and reloaded. */
 	r = fde_bag_change(bag_uid, old_pw, old_len, new_pw, new_len);
-	if (r)
-		return r == -ENODEV ? r : -EACCES;
+	if (r) {
+		r = r == -ENODEV ? r : -EACCES;
+		goto out;
+	}
 	r = fde_bag_export(bag_uid, &blob, &len);
 	fde_bag_lock(bag_uid);
-	if (r)
-		return r;
-	r = bag_propagate(c, device, u, bag_uid, blob, len, updated, &failed);
+	if (r) {
+		/* Enclave bag already carries new_pw even though export failed. */
+		if (partial)
+			*partial = 1;
+		goto out;
+	}
+
+	for (size_t i = 0; i < nv; i++) {
+		uint8_t *nb;
+
+		if (vols[i].tok < 0 || vols[i].tok_data.uid != bag_uid)
+			continue;
+		if (vols[i].tok_data.bag_len == len &&
+		    !memcmp(vols[i].tok_data.bag, blob, len)) {
+			(*updated)++;
+			continue;
+		}
+		nb = malloc(len);
+		if (nb) {
+			memcpy(nb, blob, len);
+			free(vols[i].tok_data.bag);
+			vols[i].tok_data.bag = nb;
+			vols[i].tok_data.bag_len = len;
+		}
+		if (nb && fde_replace_token(vols[i].cd, vols[i].tok, &vols[i].tok_data) == 0) {
+			(*updated)++;
+		} else {
+			failed++;
+			fprintf(stderr, "aurora-sep-fde: could not write the new key bag to %s\n",
+				vols[i].path);
+		}
+	}
 	free(blob);
+	if (failed) {
+		if (partial)
+			*partial = 1;
+		r = -EIO;
+	} else {
+		r = 0;
+	}
+out:
+	if (vols) {
+		for (size_t i = nv; i > 0; i--) {
+			size_t idx = i - 1;
+
+			if (vols[idx].tok >= 0)
+				fde_token_free(&vols[idx].tok_data);
+			if (vols[idx].cd)
+				crypt_free(vols[idx].cd);
+			fde_vol_lock_release(&vols[idx].vlock);
+		}
+		free(vols);
+	}
+	fde_bag_lock_release(&block);
+	fde_strv_free(v);
 	return r;
 }
 
@@ -828,12 +1169,19 @@ int fde_reset_by_owner(struct crypt_device *cd, const struct fde_conf *c,
 int fde_sync_bag(const struct fde_conf *c, const struct fde_user *u, int *updated)
 {
 	struct fde_state st;
+	struct fde_bag_lock block = { 0 };
 	struct bags bs;
+	char sdir_buf[4096];
+	const char *sdir = fde_resolve_state_dir(sdir_buf, sizeof(sdir_buf));
 	uint8_t *blob = NULL;
 	size_t len = 0;
-	int failed = 0, r = -ENOENT;
+	int failed = 0, r;
 
 	*updated = 0;
+	r = fde_bag_lock_acquire(sdir, &block);
+	if (r < 0)
+		return r;
+	r = -ENOENT;
 	/* Only the enclave knows which of u's bags is current: the one it holds. */
 	bags_collect(c, NULL, u, &bs);
 	for (int i = 0; i < bs.count && r == -ENOENT; i++) {
@@ -843,7 +1191,9 @@ int fde_sync_bag(const struct fde_conf *c, const struct fde_user *u, int *update
 		if (!r)
 			r = bag_propagate(c, NULL, u, bs.uid[i], blob, len, updated, &failed);
 		free(blob);
+		blob = NULL;
 	}
 	bags_free(&bs);
+	fde_bag_lock_release(&block);
 	return r;
 }
