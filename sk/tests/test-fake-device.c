@@ -420,21 +420,30 @@ int main(int argc, char **argv)
 	/* --- 1. Unset policy selection --- */
 
 	reset_env();
-	setenv("AURORA_SEP_SK_FAKE_VERSION", "2", 1);
-	setenv("AURORA_SEP_SK_FAKE_OFFER", "3", 1);
+	setenv("AURORA_SEP_SK_FAKE_VERSION", "4", 1);
+	setenv("AURORA_SEP_SK_FAKE_OFFER", "4", 1);
 	call_enroll(SSH_SK_ECDSA, SSH_SK_USER_PRESENCE_REQD, &resp, &out);
-	if (out.rc == 0 && resp != NULL && strcmp(out.devlog, "create flags=0x1\n") == 0)
-		ok("unset policy on v2 offer=3 selects CURRENT_SET (0x1)");
+	if (out.rc == 0 && resp != NULL && strcmp(out.devlog, "create flags=0x4\n") == 0)
+		ok("unset policy on v4 offer=4 selects USER_PRESENCE (0x4)");
 	else
-		bad("unset policy on v2 offer=3 (rc=%d log='%s' err='%s')", out.rc, out.devlog, out.err);
-	if (ci_contains(out.err, "unusable") && ci_contains(out.err, "backup"))
-		ok("unset policy resolving to current-set warns about finger changes and backup key");
-	else
-		bad("unset policy missing current-set/backup warning: '%s'", out.err);
+		bad("unset policy on v4 offer=4 (rc=%d log='%s' err='%s')", out.rc, out.devlog, out.err);
 	free_enroll_resp(resp);
 
-	check_refused_without_create("unset policy on v2 offer=2 (any only) refused without weakening",
-				     "2", "2", NULL, SSH_SK_USER_PRESENCE_REQD, "current-set");
+	/* Nothing stands in for presence. offer=0 is in section 4. */
+	check_refused_without_create("unset policy on offer=1 (current-set only) refused",
+				     "2", "1", NULL, SSH_SK_USER_PRESENCE_REQD, "AURORA_SEP_SK_POLICY");
+	check_refused_without_create("unset policy on offer=2 (any only) refused",
+				     "2", "2", NULL, SSH_SK_USER_PRESENCE_REQD, "AURORA_SEP_SK_POLICY");
+	check_refused_without_create("unset policy on offer=3 (current-set and any) refused",
+				     "2", "3", NULL, SSH_SK_USER_PRESENCE_REQD, "AURORA_SEP_SK_POLICY");
+	check_refused_without_create("empty policy on offer=3 refused",
+				     "2", "3", "", SSH_SK_USER_PRESENCE_REQD, "AURORA_SEP_SK_POLICY");
+	check_refused_without_create("unset policy on offer=3, user-verification refused",
+				     "2", "3", NULL, SSH_SK_USER_VERIFICATION_REQD, "AURORA_SEP_SK_POLICY");
+	check_refused_without_create("unset policy on offer=8 (passcode only) refused",
+				     "4", "8", NULL, SSH_SK_USER_PRESENCE_REQD, "AURORA_SEP_SK_POLICY");
+	check_refused_without_create("unset policy on offer=16 (unknown bit only) refused",
+				     "4", "16", NULL, SSH_SK_USER_PRESENCE_REQD, "AURORA_SEP_SK_POLICY");
 
 	reset_env();
 	setenv("AURORA_SEP_SK_FAKE_VERSION", "4", 1);

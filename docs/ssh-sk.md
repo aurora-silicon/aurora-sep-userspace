@@ -8,9 +8,12 @@ Aurora kernel with `/dev/sep-key` (version 2+ for new presence-required keys; ve
 ## Try it
 
     sudo usermod -aG sep-key $USER          # once; log in again
-    ssh-keygen -t ecdsa-sk -w /usr/lib64/libaurora-sep-sk.so -f ~/.ssh/id_ecdsa_sep
+    AURORA_SEP_SK_POLICY=current-set ssh-keygen -t ecdsa-sk -w /usr/lib64/libaurora-sep-sk.so -f ~/.ssh/id_ecdsa_sep
     export SSH_SK_PROVIDER=/usr/lib64/libaurora-sep-sk.so   # or SecurityKeyProvider in ~/.ssh/config
     ssh -i ~/.ssh/id_ecdsa_sep host                          # Touch ID per login
+
+`current-set` ties the key to the fingers enrolled now: changing them kills the key. The policies, and why one has to
+be named on today's kernels, are [below](#touch-id-and-access-policies).
 
 Sign git commits:
 
@@ -45,19 +48,16 @@ Pick the policy at enrolment with `AURORA_SEP_SK_POLICY`:
 
 | policy | macOS name | who can sign | after you enrol or remove a finger | Linux status |
 |---|---|---|---|---|
-| `presence` (default when offered) | `.userPresence` | Touch ID **or** your password | still works | waits for an enclave-checked password (below) |
-| `current-set` (current default) | `.biometryCurrentSet` | only the fingers enrolled when the key was made | **the key is dead for good** | yes (kernel flag 0x1) |
-| `any` (explicit opt-in) | `.biometryAny` | any enrolled finger | still works, new fingers too | yes (kernel flag 0x2) |
+| `presence` (default) | `.userPresence` | Touch ID **or** your password | still works | waits for an enclave-checked password (below) |
+| `current-set` | `.biometryCurrentSet` | only the fingers enrolled when the key was made | **the key is dead for good** | yes (kernel flag 0x1) |
+| `any` | `.biometryAny` | any enrolled finger | still works, new fingers too | yes (kernel flag 0x2) |
 | `passcode` | `.devicePasscode` | your password only | still works | waits for an enclave-checked password |
 
     AURORA_SEP_SK_POLICY=any ssh-keygen -t ecdsa-sk -w /usr/lib64/libaurora-sep-sk.so -f ~/.ssh/id_ecdsa_sep
 
-The default is `presence` when the kernel offers it. Until the kernel offers an enclave-checked password path, an
-unset `AURORA_SEP_SK_POLICY` picks `current-set` (matching `aurora-fidod`) and prints a warning at key creation
-that enrolling or removing a finger invalidates the key. If the kernel offers neither `presence` nor `current-set`,
-enrolment is refused rather than silently weakening to `any`; pass `AURORA_SEP_SK_POLICY=any` to opt into any
-enrolled finger explicitly. An unknown policy or an explicit policy the kernel does not offer fails the enrolment;
-there is no software fallback and no silent weakening.
+The default is `presence`, as on macOS. A kernel that does not offer it fails the enrolment: nothing stands in for
+the password. Name `current-set` or `any` to make a key that only Touch ID can use. An unknown policy, or one the
+kernel does not offer, also fails the enrolment; there is no software fallback.
 
 **Why no password yet.** On macOS the enclave checks the password itself against your keychain's key bag, so root
 cannot fake it. On Linux the only "passcode" the enclave knows today is the secret of the Linux identity key bag,
@@ -69,7 +69,7 @@ Touch ID is unlocked again. On macOS the password is the way back in; with `any`
 second way in.
 
 **Keep a backup key (recovery).** No Secure Enclave key can be exported, copied or recovered: a lost Mac, a
-reinstalled Linux, or (for default `current-set` keys) enrolling or removing any Touch ID finger invalidates the
+reinstalled Linux, or (for `current-set` keys) enrolling or removing any Touch ID finger invalidates the
 key permanently. Before relying on a Secure Enclave key, make a second key (another Mac, a hardware FIDO key, or
 an ordinary SSH key kept offline) and add it to `authorized_keys` (and git allowed signers) alongside this one.
 If you change your enrolled fingers, log in with the backup key, enrol a fresh Secure Enclave key, and replace the

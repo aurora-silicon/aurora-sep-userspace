@@ -21,14 +21,12 @@
  * enclave then refuses every signature without a fresh Touch ID match, which
  * the kernel runs inside the sign call. AURORA_SEP_SK_POLICY at enrolment
  * picks the policy:
- *   presence     Touch ID or the password (.userPresence; default when
- *                offered). Until the kernel offers it, an unset policy picks
- *                current-set and warns about finger changes and backup keys,
- *                or refuses if current-set is not offered either.
+ *   presence     Touch ID or the password (.userPresence; the default).
+ *                Nothing stands in for it: until the kernel offers it, an
+ *                unset policy fails the enrolment.
  *   current-set  only the fingers enrolled now (.biometryCurrentSet);
  *                enrolling or removing a finger makes the key unusable
- *   any          any enrolled finger, now or later (.biometryAny); requires
- *                explicit AURORA_SEP_SK_POLICY=any
+ *   any          any enrolled finger, now or later (.biometryAny)
  *   passcode     the password only (.devicePasscode)
  * An explicit or unknown policy, or one the kernel does not offer, fails the
  * enrolment without weakening. On a version 1 kernel (no enclave-enforced
@@ -507,16 +505,11 @@ static int64_t choose_policy(uint32_t offered)
 		}
 		if (offered & SEP_KEY_CREATE_USER_PRESENCE)
 			return SEP_KEY_CREATE_USER_PRESENCE;
-		if (offered & SEP_KEY_CREATE_BIOMETRY_CURRENT_SET) {
-			say("this kernel has no enclave-checked password fallback yet: the key uses "
-			    "current-set Touch ID (enrolling or removing any finger makes this key "
-			    "unusable for good). Keep a backup key; set AURORA_SEP_SK_POLICY=any "
-			    "to allow any enrolled finger instead.");
-			return SEP_KEY_CREATE_BIOMETRY_CURRENT_SET;
-		}
-		say("this kernel does not offer the default enclave policy (presence or "
-		    "current-set); set AURORA_SEP_SK_POLICY=any to opt into any enrolled finger "
-		    "explicitly");
+		say("this kernel does not offer the default policy, presence (Touch ID or password). "
+		    "To make a key without a password fallback, set AURORA_SEP_SK_POLICY: "
+		    "current-set (only the fingers enrolled now; enrolling or removing any finger "
+		    "makes the key unusable for good) or any (any enrolled finger). Keep a backup "
+		    "key.");
 		return -1;
 	}
 	for (i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
