@@ -44,8 +44,14 @@ ssh-keygen -q -Y sign -f "$T/id2" -n file "$T/msg2" </dev/null >/dev/null 2>&1
 ssh-keygen -Y verify -f "$T/allowed" -I tester -n file -s "$T/msg2.sig" < "$T/msg2" >/dev/null 2>&1 \
 	&& bad "key 2 verified as key 1" || ok "keys are distinct"
 
-# 4. presence: refused when denied; the test build can stub it
-ssh-keygen -q -t ecdsa-sk -w "$P" -N '' -f "$T/idp" </dev/null
+# 4. presence: refused on v1 (offer=0); refused when denied; the test build can stub it
+if [ "$MODE" = test ]; then
+	AURORA_SEP_SK_TEST_OFFER=0 ssh-keygen -q -t ecdsa-sk -w "$P" -N '' -f "$T/idp-v1" </dev/null >/dev/null 2>&1 \
+		&& bad "v1 kernel enrolled presence-required key" || ok "v1 kernel (offer=0) refused for presence-required key"
+	AURORA_SEP_SK_TEST_OFFER=3 ssh-keygen -q -t ecdsa-sk -w "$P" -N '' -f "$T/idp" </dev/null 2>/dev/null
+else
+	ssh-keygen -q -t ecdsa-sk -w "$P" -N '' -f "$T/idp" </dev/null
+fi
 cp "$T/msg" "$T/msgp"
 AURORA_SEP_SK_PRESENCE=deny ssh-keygen -q -Y sign -f "$T/idp" -n file "$T/msgp" </dev/null >/dev/null 2>&1 \
 	&& bad "signed with presence denied" || ok "presence denied -> no signature"
@@ -116,16 +122,24 @@ fi
 # policy choice at enrolment (test build: AURORA_SEP_SK_TEST_OFFER fakes what the kernel offers)
 if [ "$MODE" = test ]; then
 	pe() { ssh-keygen -q -t ecdsa-sk -w "$P" -N '' -C pol -f "$T/pol-$1" </dev/null 2>"$T/pol-$1.err"; }
-	AURORA_SEP_SK_TEST_OFFER=3 pe dflt && grep -q "any enrolled finger" "$T/pol-dflt.err" \
-		&& ok "default policy without a password path: biometry-any, says so" || bad "default policy: $(cat "$T/pol-dflt.err")"
+	AURORA_SEP_SK_TEST_OFFER=3 pe dflt && grep -qi "unusable" "$T/pol-dflt.err" && grep -qi "backup" "$T/pol-dflt.err" \
+		&& ok "default policy without a password path: current-set, warns about finger changes and backup key" \
+		|| bad "default policy: $(cat "$T/pol-dflt.err")"
+	AURORA_SEP_SK_TEST_OFFER=2 pe dflt_any \
+		&& bad "default policy weakened to any when current-set not offered" \
+		|| ok "default policy refused when only any is offered (no silent weakening)"
 	AURORA_SEP_SK_TEST_OFFER=3 AURORA_SEP_SK_POLICY=current-set pe cs && grep -q "unusable" "$T/pol-cs.err" \
 		&& ok "current-set policy warns about enrolment changes" || bad "current-set: $(cat "$T/pol-cs.err")"
-	AURORA_SEP_SK_TEST_OFFER=3 AURORA_SEP_SK_POLICY=any pe any && ok "any policy" || bad "any policy: $(cat "$T/pol-any.err")"
+	AURORA_SEP_SK_TEST_OFFER=2 AURORA_SEP_SK_POLICY=any pe any && ok "explicit any opt-in policy" || bad "any policy: $(cat "$T/pol-any.err")"
 	AURORA_SEP_SK_TEST_OFFER=3 AURORA_SEP_SK_POLICY=presence pe pr \
 		&& bad "presence enrolled although the kernel does not offer it" || ok "presence refused when not offered (no software fallback)"
 	AURORA_SEP_SK_TEST_OFFER=3 AURORA_SEP_SK_POLICY=passcode pe pc \
 		&& bad "passcode enrolled although the kernel does not offer it" || ok "passcode refused when not offered"
 	AURORA_SEP_SK_TEST_OFFER=3 AURORA_SEP_SK_POLICY=bogus pe bg && bad "unknown policy enrolled" || ok "unknown policy refused"
+	AURORA_SEP_SK_TEST_OFFER=0 AURORA_SEP_SK_POLICY=current-set pe v1cs \
+		&& bad "v1 kernel enrolled explicit current-set key" || ok "v1 kernel refused explicit policy"
+	AURORA_SEP_SK_TEST_OFFER=0 AURORA_SEP_SK_POLICY=bogus pe v1bg \
+		&& bad "v1 kernel enrolled unknown policy" || ok "v1 kernel refused unknown policy"
 	AURORA_SEP_SK_TEST_OFFER=15 pe full && ! grep -q "no enclave-checked" "$T/pol-full.err" \
 		&& ok "default is presence when the kernel offers it" || bad "default with presence offered: $(cat "$T/pol-full.err")"
 fi

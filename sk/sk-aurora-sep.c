@@ -15,22 +15,27 @@
  *   ECDSA-P256( SHA-256( SHA-256(application) || flags || counter || SHA-256(data) ) )
  * The enclave signs that outer digest.
  *
- * User presence: on a kernel with /dev/sep-key version 2, a key that asks for
+ * User presence: on a kernel with /dev/sep-key version 2+, a key that asks for
  * presence or verification (the default for ecdsa-sk keys) gets an access
  * policy the enclave enforces, as macOS's SecAccessControl flags do. The
  * enclave then refuses every signature without a fresh Touch ID match, which
  * the kernel runs inside the sign call. AURORA_SEP_SK_POLICY at enrolment
  * picks the policy:
- *   presence     Touch ID or the password (.userPresence; the default). Until
- *                the kernel offers it, the provider makes a biometry-any key
- *                and says so.
- *   any          any enrolled finger, now or later (.biometryAny)
+ *   presence     Touch ID or the password (.userPresence; default when
+ *                offered). Until the kernel offers it, an unset policy picks
+ *                current-set and warns about finger changes and backup keys,
+ *                or refuses if current-set is not offered either.
  *   current-set  only the fingers enrolled now (.biometryCurrentSet);
  *                enrolling or removing a finger makes the key unusable
+ *   any          any enrolled finger, now or later (.biometryAny); requires
+ *                explicit AURORA_SEP_SK_POLICY=any
  *   passcode     the password only (.devicePasscode)
- * An explicit policy the kernel does not offer fails the enrolment. On a
- * version 1 kernel the provider falls back to asking fprintd-verify on the
- * host, which root can bypass. docs/ssh-sk.md has the details.
+ * An explicit or unknown policy, or one the kernel does not offer, fails the
+ * enrolment without weakening. On a version 1 kernel (no enclave-enforced
+ * policies offered), creating a new key that asks for presence or verification
+ * is refused; -O no-touch-required keys remain allowed, and existing version 1
+ * keys continue to sign via fprintd-verify on the host. docs/ssh-sk.md has
+ * the details.
  */
 
 #include <errno.h>
@@ -116,18 +121,29 @@ static int device_error(int err)
 	}
 }
 
-/* SEP_KEY_CREATE_* bits the kernel accepts; 0 on a version 1 kernel. */
-static uint32_t backend_create_flags(void)
+/*
+ * Query SEP_KEY_CREATE_* bits the kernel accepts. Returns 0 on success
+ * (*offered is 0 on a version 1 kernel or when SEP_KEY_GET_INFO is not
+ * supported), or an SSH_SK_ERR_* code if /dev/sep-key could not be opened or
+ * queried.
+ */
+static int backend_create_flags(uint32_t *offered)
 {
 	struct sep_key_info info = { 0 };
 	int fd = open_device();
+	int ret = 0;
 
+	*offered = 0;
 	if (fd < 0)
-		return 0;
-	if (ioctl(fd, SEP_KEY_GET_INFO, &info) != 0)
-		info.flags_supported = 0;
+		return device_error(errno);
+	if (ioctl(fd, SEP_KEY_GET_INFO, &info) != 0) {
+		if (errno != ENOTTY && errno != EINVAL)
+			ret = device_error(errno);
+	} else if (info.version >= 2) {
+		*offered = info.flags_supported;
+	}
 	close(fd);
-	return info.version >= 2 ? info.flags_supported : 0;
+	return ret;
 }
 
 static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t *handle_len,
@@ -222,11 +238,12 @@ out:
 #define TEST_HANDLE_LEN (4 + 32 + SEP_KEY_PUB_LEN)
 
 /* Test only: pretend the kernel offers these SEP_KEY_CREATE_* bits. */
-static uint32_t backend_create_flags(void)
+static int backend_create_flags(uint32_t *offered)
 {
 	const char *o = getenv("AURORA_SEP_SK_TEST_OFFER");
 
-	return o ? (uint32_t)strtoul(o, NULL, 0) : 0;
+	*offered = o ? (uint32_t)strtoul(o, NULL, 0) : 0;
+	return 0;
 }
 
 static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t *handle_len,
@@ -310,14 +327,27 @@ out:
 
 /* ---------- user presence ---------- */
 
+/* Handle header layout from drivers/soc/apple/key.rs. */
+#define SEP_HANDLE_HDR_V1	12
+#define SEP_HANDLE_HDR_V2	16
+#define SEP_HANDLE_BIOMETRY	0x01
+#define SEP_HANDLE_USER_BAG	0x04
+
 /*
- * Whether the handle is a /dev/sep-key version 2 biometric key: the enclave
- * itself refuses to sign without a fresh Touch ID match, so no host check is
- * needed. Handle layout: "SEPK", version, flags (bit 0), ...
+ * Whether the handle carries an access-control policy the Secure Enclave
+ * enforces itself, so no host presence check is needed:
+ *   v1 header ("SEPK", 1, flags, ...): bit 0 (biometric ACL)
+ *   v2 header ("SEPK", 2, flags, ...): bit 2 only (gated user-bag ACL)
  */
 static int enclave_enforced(const uint8_t *handle, size_t len)
 {
-	return len > 12 && memcmp(handle, "SEPK", 4) == 0 && handle[4] == 1 && (handle[5] & 1);
+	if (len <= SEP_HANDLE_HDR_V1 || memcmp(handle, "SEPK", 4) != 0)
+		return 0;
+	if (handle[4] == 1)
+		return (handle[5] & SEP_HANDLE_BIOMETRY) != 0;
+	if (handle[4] == 2)
+		return len > SEP_HANDLE_HDR_V2 && handle[5] == SEP_HANDLE_USER_BAG;
+	return 0;
 }
 
 /*
@@ -410,10 +440,11 @@ SK_EXPORT uint32_t sk_api_version(void)
 }
 
 /*
- * The SEP_KEY_CREATE_* policy for a key that wants presence, from
- * AURORA_SEP_SK_POLICY and what the kernel offers. Returns 0 (no enclave
- * policy: version 1 kernel) or the flag; -1 for an unknown or unavailable
- * explicit policy.
+ * The SEP_KEY_CREATE_* policy for a key that asks for presence or
+ * verification, from AURORA_SEP_SK_POLICY and what the kernel offers. Never
+ * falls back to a weaker policy or to a host-only check: returns the chosen
+ * non-zero flag, or -1 if the policy is unknown or cannot be enforced by the
+ * Secure Enclave on this kernel.
  */
 static int64_t choose_policy(uint32_t offered)
 {
@@ -426,28 +457,46 @@ static int64_t choose_policy(uint32_t offered)
 	};
 	size_t i;
 
-	if (!offered)
-		return 0;
 	if (!p || !*p) {
+		if (!offered) {
+			say("this kernel's /dev/sep-key (version 1) cannot enforce Touch ID in the "
+			    "Secure Enclave (presence is checked on the host only); refusing to "
+			    "enrol a presence-required key. Upgrade to a /dev/sep-key version 2+ "
+			    "kernel, or use -O no-touch-required for a key that does not claim "
+			    "enclave-checked presence.");
+			return -1;
+		}
 		if (offered & SEP_KEY_CREATE_USER_PRESENCE)
 			return SEP_KEY_CREATE_USER_PRESENCE;
-		if (offered & SEP_KEY_CREATE_BIOMETRY_ANY) {
-			say("this kernel has no enclave-checked password fallback yet: the key needs Touch ID "
-			    "(any enrolled finger). Keep a backup key.");
-			return SEP_KEY_CREATE_BIOMETRY_ANY;
+		if (offered & SEP_KEY_CREATE_BIOMETRY_CURRENT_SET) {
+			say("this kernel has no enclave-checked password fallback yet: the key uses "
+			    "current-set Touch ID (enrolling or removing any finger makes this key "
+			    "unusable for good). Keep a backup key; set AURORA_SEP_SK_POLICY=any "
+			    "to allow any enrolled finger instead.");
+			return SEP_KEY_CREATE_BIOMETRY_CURRENT_SET;
 		}
-		return offered & SEP_KEY_CREATE_BIOMETRY_CURRENT_SET;
+		say("this kernel does not offer the default enclave policy (presence or "
+		    "current-set); set AURORA_SEP_SK_POLICY=any to opt into any enrolled finger "
+		    "explicitly");
+		return -1;
 	}
 	for (i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
 		if (strcmp(p, tab[i].name) != 0)
 			continue;
+		if (!offered) {
+			say("this kernel's /dev/sep-key (version 1) cannot enforce %s in the "
+			    "Secure Enclave; upgrade to a /dev/sep-key version 2+ kernel",
+			    tab[i].what);
+			return -1;
+		}
 		if (!(offered & tab[i].flag)) {
-			say("AURORA_SEP_SK_POLICY=%s (%s) is not offered by this kernel", p, tab[i].what);
+			say("AURORA_SEP_SK_POLICY=%s (%s) is not offered by this kernel", p,
+			    tab[i].what);
 			return -1;
 		}
 		if (tab[i].flag == SEP_KEY_CREATE_BIOMETRY_CURRENT_SET)
-			say("current-set key: enrolling or removing any finger makes this key unusable "
-			    "for good. Keep a backup key.");
+			say("current-set key: enrolling or removing any finger makes this key "
+			    "unusable for good. Keep a backup key.");
 		return tab[i].flag;
 	}
 	say("AURORA_SEP_SK_POLICY=%s: use presence, any, current-set or passcode", p);
@@ -480,12 +529,18 @@ SK_EXPORT int sk_enroll(uint32_t alg, const uint8_t *challenge, size_t challenge
 		return SSH_SK_ERR_UNSUPPORTED;
 	}
 	/*
-	 * A key that wants presence or verification gets an enclave-enforced
-	 * policy when the kernel offers one.
+	 * A key that wants presence or verification must receive an
+	 * enclave-enforced policy; refuse if the kernel offers none or cannot
+	 * satisfy the requested policy.
 	 */
 	kflags = 0;
 	if (flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) {
-		policy = choose_policy(backend_create_flags());
+		uint32_t offered = 0;
+
+		ret = backend_create_flags(&offered);
+		if (ret != 0)
+			return ret;
+		policy = choose_policy(offered);
 		if (policy < 0)
 			return SSH_SK_ERR_UNSUPPORTED;
 		kflags = (uint32_t)policy;
