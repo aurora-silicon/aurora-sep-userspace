@@ -95,7 +95,7 @@ dracut_run() { # <log> <check|install|installkernel> ; env: FAKE_PARMS, hostonly
 
 mkroot "$T/root"
 rm -rf "$T/initdir"; : >"$T/d.log"
-FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
+aurora_sep_machine_unlock=yes FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
 if has "$T/d.log" "lib /usr/lib64/cryptsetup/libcryptsetup-token-aurora-sep.so"; then pass "dracut: token plugin"; else fail "dracut: token plugin"; fi
 if has "$T/d.log" "file /usr/lib/systemd/system/systemd-cryptsetup@.service.d/aurora-sep.conf"; then pass "dracut: cryptsetup wait drop-in"; else fail "dracut: drop-in"; fi
 if has "$T/d.log" "file /etc/aurora-sep/fde.conf"; then pass "dracut: fde.conf (boot-chain policy)"; else fail "dracut: fde.conf"; fi
@@ -113,7 +113,7 @@ if (cd "$T/root" && sed 's|  /|  |' "$sums" | sha256sum -c --status); then pass 
 if grep -q "^mod apple_sep$" "$T/d.log" && grep -q "^mod algif_aead ccm" "$T/d.log"; then pass "dracut: apple_sep and AF_ALG ccm modules"; else fail "dracut: modules"; fi
 
 rm -rf "$T/initdir"; : >"$T/d.log"
-FAKE_PARMS=$PARMS_OLD dracut_run "$T/d.log" install
+aurora_sep_machine_unlock=yes FAKE_PARMS=$PARMS_OLD dracut_run "$T/d.log" install
 FAKE_PARMS=$PARMS_OLD dracut_run "$T/d.log" installkernel
 if grep -q "^mod apple_sep$" "$T/d.log" || grep -q "aurora-sep-initrd.service" "$T/d.log" || grep -q "keybag" "$T/d.log"; then
 	fail "dracut: a kernel without keystore_only must not get the driver, unit or key store"
@@ -124,7 +124,7 @@ if grep -q "^warn aurora-sep: apple_sep in 7.3.0-test has no key-store-only phas
 if has "$T/d.log" "lib /usr/lib64/cryptsetup/libcryptsetup-token-aurora-sep.so"; then pass "dracut: plugin still installed on an old kernel"; else fail "dracut: plugin on old kernel"; fi
 
 rm -rf "$T/initdir"; : >"$T/d.log"; rm "$T/root/var/lib/aurora-sep-keybag.bin"
-FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
+aurora_sep_machine_unlock=yes FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
 if grep -q "aurora-sep-initrd.service\|refkey" "$T/d.log"; then fail "dracut: no key bag means no unit"; else pass "dracut: no key store, no unit"; fi
 mkroot "$T/root"
 
@@ -156,7 +156,7 @@ cpio_run() { # <log> ; env: FAKE_PARMS ; the fake root is the real / here, so us
 		# The hook reads the live system's paths; point them at the fake root.
 		# shellcheck source=/dev/null
 		. <(sed -e "s|/usr/lib/cryptsetup/|$T/root/usr/lib/cryptsetup/|" \
-			-e "s|\[\[ ! -s /var/lib|[[ ! -s $T/root/var/lib|" \
+			-e "s| -s /var/lib| -s $T/root/var/lib|g" \
 			-e "s|\[\[ -s \$f \]\]|[[ -s $T/root\$f ]]|" \
 			-e "s|<\"\$f\"|<\"$T/root\$f\"|" \
 			-e "s|\[\[ -r /etc/aurora-sep/fde.conf \]\]|[[ -r $T/root/etc/aurora-sep/fde.conf ]]|" \
@@ -166,7 +166,7 @@ cpio_run() { # <log> ; env: FAKE_PARMS ; the fake root is the real / here, so us
 }
 mkroot "$T/root"
 rm -rf "$T/build"; : >"$T/m.log"
-FAKE_PARMS=$PARMS_NEW cpio_run "$T/m.log"
+AURORA_SEP_MACHINE_UNLOCK=yes FAKE_PARMS=$PARMS_NEW cpio_run "$T/m.log"
 if grep -q "^bin .*/libcryptsetup-token-aurora-sep.so$" "$T/m.log"; then pass "mkinitcpio: token plugin"; else fail "mkinitcpio: plugin"; fi
 if has "$T/m.log" "mod apple_sep" && has "$T/m.log" "mod algif_aead?" && has "$T/m.log" "mod ccm?"; then pass "mkinitcpio: apple_sep and AF_ALG ccm modules"; else fail "mkinitcpio: modules"; fi
 if has "$T/m.log" "file /var/lib/aurora-sep-keybag.bin 0600" && has "$T/m.log" "file /var/lib/aurora-sep-refkey.bin 0600"; then pass "mkinitcpio: key store copies 0600"; else fail "mkinitcpio: key store"; fi
@@ -177,18 +177,23 @@ if has "$T/m.log" "file /etc/aurora-sep/fde.conf "; then pass "mkinitcpio: fde.c
 if [ "$(wc -l <"$T/build/usr/lib/aurora-sep/initrd-keystore.sha256")" = 2 ]; then pass "mkinitcpio: key store hashes recorded"; else fail "mkinitcpio: hashes"; fi
 
 rm -rf "$T/build"; : >"$T/m.log"
-FAKE_PARMS=$PARMS_OLD cpio_run "$T/m.log"
+AURORA_SEP_MACHINE_UNLOCK=yes FAKE_PARMS=$PARMS_OLD cpio_run "$T/m.log"
 if grep -q "mod apple_sep$\|keybag\|aurora-sep-initrd.service" "$T/m.log"; then fail "mkinitcpio: old kernel must get the plugin only"; else pass "mkinitcpio: kernel without keystore_only gets the plugin only"; fi
 
 # ---- password mode (keystore_only=2) ----
 mkroot "$T/root"
 conf=$T/initdir/usr/lib/aurora-sep/initrd.conf
 rm -rf "$T/initdir"; : >"$T/d.log"
-FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
+aurora_sep_machine_unlock=yes FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
 if [ "$(cat "$conf")" = AURORA_SEP_KEYSTORE_ONLY=1 ]; then pass "dracut: machine tokens only -> keystore_only=1"; else fail "dracut: mode 1 conf"; fi
 rm -rf "$T/initdir"; : >"$T/d.log"
 hostonly=1 FAKE_PW_DEV=/dev/nvme0n1p5 FAKE_PARMS=$PARMS_BAGS dracut_run "$T/d.log" install
 if [ "$(cat "$conf")" = AURORA_SEP_KEYSTORE_ONLY=2 ]; then pass "dracut: host password token -> keystore_only=2"; else fail "dracut: mode 2 from host token"; fi
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/d.log" && [ ! -s "$T/initdir/usr/lib/aurora-sep/initrd-keystore.sha256" ]; then
+	pass "dracut: password-only never embeds existing machine store"
+else
+	fail "dracut: password-only embeds existing machine store"
+fi
 rm -rf "$T/initdir"; : >"$T/d.log"; rm "$T/root/var/lib/aurora-sep-keybag.bin"
 aurora_sep_password_unlock=yes FAKE_PARMS=$PARMS_BAGS dracut_run "$T/d.log" install
 if [ "$(cat "$conf" 2>/dev/null)" = AURORA_SEP_KEYSTORE_ONLY=2 ] && has "$T/d.log" "file /usr/lib/systemd/system/aurora-sep-initrd.service"; then
@@ -199,14 +204,57 @@ fi
 mkroot "$T/root"
 rm -rf "$T/initdir"; : >"$T/d.log"
 aurora_sep_password_unlock=yes FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
-if [ "$(cat "$conf")" = AURORA_SEP_KEYSTORE_ONLY=1 ] && grep -q "^warn aurora-sep: apple_sep in 7.3.0-test cannot unlock a user's key bag" "$T/d.log"; then
-	pass "dracut: kernel without user bags stays at 1 and says why"
+if [ ! -e "$conf" ] && ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/d.log" && grep -q "^warn aurora-sep: apple_sep in 7.3.0-test cannot unlock a user's key bag" "$T/d.log"; then
+	pass "dracut: kernel without user bags uses passphrase, no machine store"
 else
 	fail "dracut: old kernel with password unlock"
 fi
 rm -rf "$T/build"; : >"$T/m.log"
 AURORA_SEP_PASSWORD_UNLOCK=yes FAKE_PARMS=$PARMS_BAGS cpio_run "$T/m.log"
 if [ "$(cat "$T/build/usr/lib/aurora-sep/initrd.conf")" = AURORA_SEP_KEYSTORE_ONLY=2 ]; then pass "mkinitcpio: password unlock -> keystore_only=2"; else fail "mkinitcpio: mode 2"; fi
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/m.log" && [ ! -s "$T/build/usr/lib/aurora-sep/initrd-keystore.sha256" ]; then
+	pass "mkinitcpio: password-only never embeds existing machine store"
+else
+	fail "mkinitcpio: password-only embeds existing machine store"
+fi
+
+# No explicit machine intent: stale files must never turn on unattended unlock.
+rm -rf "$T/initdir"; : >"$T/d.log"
+FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/d.log" && [ ! -e "$conf" ]; then pass "dracut: unknown intent uses passphrase"; else fail "dracut: unknown intent"; fi
+rm -rf "$T/build"; : >"$T/m.log"
+FAKE_PARMS=$PARMS_NEW cpio_run "$T/m.log"
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/m.log" && [ ! -e "$T/build/usr/lib/aurora-sep/initrd.conf" ]; then pass "mkinitcpio: unknown intent uses passphrase"; else fail "mkinitcpio: unknown intent"; fi
+
+# Mixed machine + password unlock must be deliberately requested for both.
+rm -rf "$T/initdir"; : >"$T/d.log"
+aurora_sep_machine_unlock=yes aurora_sep_password_unlock=yes FAKE_PARMS=$PARMS_BAGS dracut_run "$T/d.log" install
+if [ "$(cat "$conf")" = AURORA_SEP_KEYSTORE_ONLY=2 ] && has "$T/d.log" "file /var/lib/aurora-sep-keybag.bin" && has "$T/d.log" "file /var/lib/aurora-sep-refkey.bin"; then pass "dracut: explicit mixed mode"; else fail "dracut: explicit mixed mode"; fi
+rm -rf "$T/build"; : >"$T/m.log"
+AURORA_SEP_MACHINE_UNLOCK=yes AURORA_SEP_PASSWORD_UNLOCK=yes FAKE_PARMS=$PARMS_BAGS cpio_run "$T/m.log"
+if [ "$(cat "$T/build/usr/lib/aurora-sep/initrd.conf")" = AURORA_SEP_KEYSTORE_ONLY=2 ] && has "$T/m.log" "file /var/lib/aurora-sep-keybag.bin 0600" && has "$T/m.log" "file /var/lib/aurora-sep-refkey.bin 0600"; then pass "mkinitcpio: explicit mixed mode"; else fail "mkinitcpio: explicit mixed mode"; fi
+
+# Partial machine store cannot justify embedding the remaining identity secret.
+rm -f "$T/root/var/lib/aurora-sep-refkey.bin" "$T/root/var/lib/aurora-sep-refkey-v2.bin"
+rm -rf "$T/initdir"; : >"$T/d.log"
+aurora_sep_machine_unlock=yes FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/d.log" && [ ! -e "$conf" ]; then pass "dracut: partial store refused"; else fail "dracut: partial store"; fi
+rm -rf "$T/build"; : >"$T/m.log"
+AURORA_SEP_MACHINE_UNLOCK=yes FAKE_PARMS=$PARMS_NEW cpio_run "$T/m.log"
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/m.log" && [ ! -e "$T/build/usr/lib/aurora-sep/initrd.conf" ]; then pass "mkinitcpio: partial store refused"; else fail "mkinitcpio: partial store"; fi
+rm -rf "$T/initdir"; : >"$T/d.log"
+aurora_sep_machine_unlock=yes aurora_sep_password_unlock=yes FAKE_PARMS=$PARMS_BAGS dracut_run "$T/d.log" install
+if [ "$(cat "$conf")" = AURORA_SEP_KEYSTORE_ONLY=2 ] && ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/d.log"; then pass "dracut: mixed partial store keeps password only"; else fail "dracut: mixed partial store"; fi
+rm -rf "$T/build"; : >"$T/m.log"
+AURORA_SEP_MACHINE_UNLOCK=yes AURORA_SEP_PASSWORD_UNLOCK=yes FAKE_PARMS=$PARMS_BAGS cpio_run "$T/m.log"
+if [ "$(cat "$T/build/usr/lib/aurora-sep/initrd.conf")" = AURORA_SEP_KEYSTORE_ONLY=2 ] && ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/m.log"; then pass "mkinitcpio: mixed partial store keeps password only"; else fail "mkinitcpio: mixed partial store"; fi
+mkroot "$T/root"
+rm -rf "$T/initdir"; : >"$T/d.log"
+aurora_sep_machine_unlock=YES FAKE_PARMS=$PARMS_NEW dracut_run "$T/d.log" install
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/d.log"; then pass "dracut: invalid opt-in does not copy"; else fail "dracut: invalid opt-in"; fi
+rm -rf "$T/build"; : >"$T/m.log"
+AURORA_SEP_MACHINE_UNLOCK=1 FAKE_PARMS=$PARMS_NEW cpio_run "$T/m.log"
+if ! grep -Eq '^file /var/lib/aurora-sep-(keybag|refkey)' "$T/m.log"; then pass "mkinitcpio: invalid opt-in does not copy"; else fail "mkinitcpio: invalid opt-in"; fi
 
 # ---- units and loader ----
 u=$here/initrd/aurora-sep-initrd.service

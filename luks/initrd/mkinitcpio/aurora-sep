@@ -34,7 +34,7 @@ _aurora_sep_wants_user_bags() {
 }
 
 build() {
-    local plugin=/usr/lib/cryptsetup/libcryptsetup-token-aurora-sep.so f mode=1 sums=""
+    local plugin=/usr/lib/cryptsetup/libcryptsetup-token-aurora-sep.so f mode=1 machine=0 sums=""
 
     if [[ ! -e $plugin ]]; then
         error "aurora-sep: $plugin is missing"
@@ -65,20 +65,33 @@ build() {
             warning "aurora-sep: apple_sep in $KERNELVERSION cannot unlock a user's key bag in the initrd; volumes sealed to a password will ask for their passphrase or recovery key there"
         fi
     fi
-    if [[ ! -s /var/lib/aurora-sep-keybag.bin && $mode == 1 ]]; then
-        warning "aurora-sep: this system has no Secure Enclave key store in /var/lib yet; volumes sealed by it will ask for their passphrase in the initrd"
+    # Copy the machine identity store only for an explicitly opted-in
+    # machine auto-unlock build. Password tokens do not need these secrets;
+    # mere file presence is not permission to embed them in the boot image.
+    if [[ ${AURORA_SEP_MACHINE_UNLOCK:-} == yes ]]; then
+        if [[ -s /var/lib/aurora-sep-keybag.bin ]] &&
+            [[ -s /var/lib/aurora-sep-refkey.bin || -s /var/lib/aurora-sep-refkey-v2.bin ]]; then
+            machine=1
+        else
+            warning "aurora-sep: machine auto-unlock requested without a complete key store; use the recovery passphrase"
+        fi
+    fi
+    if [[ $machine == 0 && $mode == 1 ]]; then
+        warning "aurora-sep: machine key store not included; use the passphrase or explicitly opt in to machine auto-unlock"
         return 0
     fi
 
     add_module apple_sep
     # Read-only copies of the key store at the paths the driver reads. Only
     # this Mac's SEP under this Linux OS identity can use them.
-    for f in /var/lib/aurora-sep-keybag.bin /var/lib/aurora-sep-refkey.bin \
-        /var/lib/aurora-sep-refkey-v2.bin; do
-        [[ -s $f ]] || continue
-        add_file "$f" "$f" 0600
-        sums+="$(sha256sum <"$f" | cut -d' ' -f1)  $f"$'\n'
-    done
+    if [[ $machine == 1 ]]; then
+        for f in /var/lib/aurora-sep-keybag.bin /var/lib/aurora-sep-refkey.bin \
+            /var/lib/aurora-sep-refkey-v2.bin; do
+            [[ -s $f ]] || continue
+            add_file "$f" "$f" 0600
+            sums+="$(sha256sum <"$f" | cut -d' ' -f1)  $f"$'\n'
+        done
+    fi
     add_dir /usr/lib/aurora-sep
     printf '%s' "$sums" >"$BUILDROOT/usr/lib/aurora-sep/initrd-keystore.sha256"
     printf 'AURORA_SEP_KEYSTORE_ONLY=%s\n' "$mode" >"$BUILDROOT/usr/lib/aurora-sep/initrd.conf"

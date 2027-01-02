@@ -30,6 +30,8 @@ In the LUKS2 header, as now. The `aurora-sep` token holds the SEP-sealed trusted
 | `aurora-sep-initrd.service` | loads the driver in its key-store-only phase before `cryptsetup-pre.target` |
 | a `systemd-cryptsetup@.service` drop-in | gives the plugin a longer SEP wait in the initrd |
 
+Machine auto-unlock is opt-in at image generation: set `aurora_sep_machine_unlock="yes"` in dracut configuration or `AURORA_SEP_MACHINE_UNLOCK=yes` in mkinitcpio.conf only if a genuine machine-sealed token must unlock in the initrd, including mixed machine/password use. Password-only or unknown intent does not copy machine key-store files, even if they already exist. Ensure a working recovery passphrase before rebuilding an existing image; without opt-in the legacy machine token falls back to that passphrase. This does not remove copies in old images. Machine key-store material on unencrypted boot storage is not protected from offline reads by Unix permissions; the choice requires a deliberate custody and boot-security assessment.
+
 The key store copies are never written in the initrd. They are what the driver needs to recover the identity key bag and reach the machine reference key. They are only useful to this Mac's SEP under this Linux OS identity; on an unencrypted root they already sit in the clear in `/var/lib`. The image that carries them must stay readable by root only: dracut and mkinitcpio write `0600` images, and on NixOS they go in through `boot.initrd.secrets` so they never reach the world-readable Nix store.
 
 The host-state store, the Catacomb files and the xART guard files are not copied. Nothing in the initrd needs them.

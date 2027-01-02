@@ -79,7 +79,7 @@ installkernel() {
 }
 
 install() {
-    local plugin f mode sums=""
+    local plugin f mode machine=0 sums=""
 
     plugin=$(_aurora_sep_plugin) || return 1
     inst_library "$plugin"
@@ -104,21 +104,34 @@ install() {
     fi
     # Machine-sealed tokens need the key store copies; password tokens carry
     # their wrapped bag in the LUKS2 header and need none.
-    if [[ ! -s $dracutsysrootdir/var/lib/aurora-sep-keybag.bin && $mode == 1 ]]; then
-        dwarning "aurora-sep: this system has no Secure Enclave key store in /var/lib yet; volumes sealed by it will ask for their passphrase in the initrd"
+    # Copy the machine identity store only for an explicitly opted-in
+    # machine auto-unlock build. Password tokens do not need these secrets;
+    # mere file presence is not permission to embed them in the boot image.
+    if [[ ${aurora_sep_machine_unlock:-} == yes ]]; then
+        if [[ -s $dracutsysrootdir/var/lib/aurora-sep-keybag.bin ]] &&
+            [[ -s $dracutsysrootdir/var/lib/aurora-sep-refkey.bin || -s $dracutsysrootdir/var/lib/aurora-sep-refkey-v2.bin ]]; then
+            machine=1
+        else
+            dwarning "aurora-sep: machine auto-unlock requested without a complete key store; use the recovery passphrase"
+        fi
+    fi
+    if [[ $machine == 0 && $mode == 1 ]]; then
+        dwarning "aurora-sep: machine key store not included; use the passphrase or explicitly opt in to machine auto-unlock"
         return 0
     fi
 
     # Read-only copies of the key store at the paths the driver reads. Only
     # this Mac's SEP under this Linux OS identity can use them. dracut writes
     # the image 0600.
-    for f in /var/lib/aurora-sep-keybag.bin /var/lib/aurora-sep-refkey.bin \
-        /var/lib/aurora-sep-refkey-v2.bin; do
-        [[ -s $dracutsysrootdir$f ]] || continue
-        inst_simple "$f"
-        chmod 0600 "$initdir$f"
-        sums+="$(sha256sum <"$dracutsysrootdir$f" | cut -d' ' -f1)  $f"$'\n'
-    done
+    if [[ $machine == 1 ]]; then
+        for f in /var/lib/aurora-sep-keybag.bin /var/lib/aurora-sep-refkey.bin \
+            /var/lib/aurora-sep-refkey-v2.bin; do
+            [[ -s $dracutsysrootdir$f ]] || continue
+            inst_simple "$f"
+            chmod 0600 "$initdir$f"
+            sums+="$(sha256sum <"$dracutsysrootdir$f" | cut -d' ' -f1)  $f"$'\n'
+        done
+    fi
     mkdir -p "$initdir/usr/lib/aurora-sep"
     printf '%s' "$sums" >"$initdir/usr/lib/aurora-sep/initrd-keystore.sha256"
     printf 'AURORA_SEP_KEYSTORE_ONLY=%s\n' "$mode" >"$initdir/usr/lib/aurora-sep/initrd.conf"
