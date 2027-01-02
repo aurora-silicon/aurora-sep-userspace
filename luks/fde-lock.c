@@ -252,6 +252,30 @@ int fde_flock_wait(int fd, uint32_t timeout_ms)
 	return fde_flock_wait_until(fd, fde_monotonic_ms() + (uint64_t)timeout_ms);
 }
 
+/*
+ * Open (creating it if needed) the lock file name in state_dir. Any failure is
+ * reported here with its real cause and returned as -ENOLCK, so a caller can't
+ * mistake the file system's -EACCES for the Secure Enclave refusing a password.
+ */
+static int open_lock_file(const char *state_dir, const char *name)
+{
+	char path[4096];
+	int fd, r;
+
+	r = fde_ensure_dir_0700(state_dir);
+	if (r == 0 && snprintf(path, sizeof(path), "%s/%s", state_dir, name) >= (int)sizeof(path))
+		r = -ENAMETOOLONG;
+	if (r == 0) {
+		fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+		if (fd >= 0)
+			return fd;
+		r = -errno;
+	}
+	fprintf(stderr, "aurora-sep: cannot open the lock file %s/%s (%s)\n", state_dir, name,
+		strerror(-r));
+	return -ENOLCK;
+}
+
 static struct {
 	char uuid[37];
 	int fd;
@@ -264,7 +288,6 @@ static int g_bag_lock_refs = 0;
 int fde_bag_lock_acquire_until(const char *state_dir, uint64_t deadline_ms,
 			       struct fde_bag_lock *lk)
 {
-	char path[4096];
 	int fd, r;
 
 	if (!state_dir || !*state_dir || !lk)
@@ -280,14 +303,9 @@ int fde_bag_lock_acquire_until(const char *state_dir, uint64_t deadline_ms,
 		if (g_vol_locks[i].refs > 0)
 			return -EDEADLK;
 	}
-	r = fde_ensure_dir_0700(state_dir);
-	if (r)
-		return r;
-	if (snprintf(path, sizeof(path), "%s/lock-bag-global", state_dir) >= (int)sizeof(path))
-		return -ENAMETOOLONG;
-	fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+	fd = open_lock_file(state_dir, "lock-bag-global");
 	if (fd < 0)
-		return -errno;
+		return fd;
 	r = fde_flock_wait_until(fd, deadline_ms);
 	if (r < 0) {
 		close(fd);
@@ -323,7 +341,7 @@ void fde_bag_lock_release(struct fde_bag_lock *lk)
 int fde_vol_lock_acquire_until(const char *state_dir, const char *uuid_str,
 			       uint64_t deadline_ms, struct fde_vol_lock *lk)
 {
-	char norm[37], path[4096];
+	char norm[37], name[48];
 	int slot = -1, other_held = 0, fd, r;
 
 	if (!state_dir || !*state_dir || !uuid_str || !lk || !normalize_uuid_str(uuid_str, norm))
@@ -346,14 +364,10 @@ int fde_vol_lock_acquire_until(const char *state_dir, const char *uuid_str,
 		return -EDEADLK;
 	if (slot < 0)
 		return -EMFILE;
-	r = fde_ensure_dir_0700(state_dir);
-	if (r)
-		return r;
-	if (snprintf(path, sizeof(path), "%s/lock-%s", state_dir, norm) >= (int)sizeof(path))
-		return -ENAMETOOLONG;
-	fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+	snprintf(name, sizeof(name), "lock-%s", norm);
+	fd = open_lock_file(state_dir, name);
 	if (fd < 0)
-		return -errno;
+		return fd;
 	r = fde_flock_wait_until(fd, deadline_ms);
 	if (r < 0) {
 		close(fd);

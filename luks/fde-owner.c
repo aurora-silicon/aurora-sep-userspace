@@ -923,6 +923,17 @@ static int chg_vol_collect_one(const char *path, const struct fde_user *u,
 	return 0;
 }
 
+/* Finds u's volumes: device (may be NULL) and the registered list v. */
+static int chg_vol_collect(const char *device, char **v, const struct fde_user *u,
+			   struct chg_vol *vols, size_t *nv)
+{
+	int r = device ? chg_vol_collect_one(device, u, vols, nv) : 0;
+
+	for (char **p = v; r == 0 && p && *p; p++)
+		r = chg_vol_collect_one(*p, u, vols, nv);
+	return r;
+}
+
 int fde_change_password(const struct fde_conf *c, const char *device, const struct fde_user *u,
 			const char *old_pw, size_t old_len, const char *new_pw, size_t new_len,
 			int *updated, int *partial)
@@ -946,15 +957,6 @@ int fde_change_password(const struct fde_conf *c, const char *device, const stru
 	if (fde_recovery_key_normalize(new_pw, new_len, rk) == 0)
 		return -EINVAL;	/* would be routed to recovery tokens at the prompt */
 
-	/* One total deadline across global bag lock + every target volume lock. */
-	deadline = fde_monotonic_ms() + (uint64_t)fde_get_lock_timeout_ms();
-
-	/* Serialize bag change/export + multi-volume updates globally so two
-	 * password changes can never interleave and write an older bag last. */
-	r = fde_bag_lock_acquire_until(sdir, deadline, &block);
-	if (r < 0)
-		return r;
-
 	v = fde_volumes_list(c);
 	for (char **p = v; p && *p; p++)
 		n++;
@@ -963,20 +965,30 @@ int fde_change_password(const struct fde_conf *c, const char *device, const stru
 		r = -ENOMEM;
 		goto out;
 	}
-	if (device) {
-		r = chg_vol_collect_one(device, u, vols, &nv);
-		if (r < 0)
-			goto out;
-	}
-	for (char **p = v; p && *p; p++) {
-		r = chg_vol_collect_one(*p, u, vols, &nv);
-		if (r < 0)
-			goto out;
-	}
-	if (nv == 0) {
+	/* A user without an encrypted volume has nothing to change, so don't
+	 * take a lock that could fail or wait. */
+	r = chg_vol_collect(device, v, u, vols, &nv);
+	if (r == 0 && nv == 0)
 		r = -ENOENT;
+	if (r < 0)
 		goto out;
-	}
+
+	/* One total deadline across global bag lock + every target volume lock. */
+	deadline = fde_monotonic_ms() + (uint64_t)fde_get_lock_timeout_ms();
+
+	/* Serialize bag change/export + multi-volume updates globally so two
+	 * password changes can never interleave and write an older bag last. */
+	r = fde_bag_lock_acquire_until(sdir, deadline, &block);
+	if (r < 0)
+		goto out;
+
+	/* The volumes may have changed while waiting: find them again. */
+	nv = 0;
+	r = chg_vol_collect(device, v, u, vols, &nv);
+	if (r == 0 && nv == 0)
+		r = -ENOENT;
+	if (r < 0)
+		goto out;
 	if (nv > 1)
 		qsort(vols, nv, sizeof(*vols), cmp_chg_vol);
 

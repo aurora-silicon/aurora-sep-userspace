@@ -1176,5 +1176,34 @@ else
 	fail "bag_propagate fde_load failure under lock failed (r_12fail=$r_12fail)"
 fi
 
+# A lock directory that can't be written (as under a policy that doesn't allow
+# it): a user without an encrypted volume is not affected, and the others are
+# not told that their password was wrong.
+D13="$T/nolock"; mkdir -p "$D13/mac" "$D13/state"; : >"$D13/fde-volumes"
+B13="$D13/b.img"
+E13="AURORA_SEP_FDE_MOCK=$D13/mac AURORA_SEP_FDE_STATE_DIR=$D13/state AURORA_SEP_FDE_VOLUMES=$D13/fde-volumes"
+mk "$B13"
+env $E13 "$F" enroll --user alice --unlock-key-file "$T/pass" --password-file "$T/alice" "$B13" >/dev/null 2>&1 ||
+	fail "nolock: enroll"
+rm -f "$D13"/state/lock-*
+chmod 0500 "$D13/state"
+r_13n=0; env $E13 $NOWRITE sh -c 'printf "%s\0%s\0" "bob-pw-1" "bob-pw-2" | "$1" passwd-hook --user bob' sh "$F" >"$D13/none.out" 2>&1 || r_13n=$?
+r_13v=0; env $E13 $NOWRITE sh -c 'printf "%s\0%s\0" "alice-pw-1" "alice-pw-2" | "$1" passwd-hook --user alice' sh "$F" >"$D13/vol.out" 2>&1 || r_13v=$?
+chmod 0700 "$D13/state"
+if [ "$r_13n" -eq 0 ] && [ ! -s "$D13/none.out" ]; then
+	pass "lock directory not writable: a user without an encrypted volume is not affected"
+else
+	cat "$D13/none.out" >&2
+	fail "lock directory not writable: user without a volume (r=$r_13n)"
+fi
+if [ "$r_13v" -eq 1 ] && grep -q 'cannot open the lock file .*Permission denied' "$D13/vol.out" &&
+   grep -q 'was not changed (could not open the lock file)' "$D13/vol.out" &&
+   ! grep -q 'wrong password' "$D13/vol.out"; then
+	pass "lock directory not writable: the real cause is reported, not a wrong password"
+else
+	cat "$D13/vol.out" >&2
+	fail "lock directory not writable: message (r=$r_13v)"
+fi
+
 echo "test-owners: $fails failure(s)"
 [ "$fails" = 0 ]

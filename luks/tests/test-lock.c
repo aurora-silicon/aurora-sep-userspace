@@ -128,7 +128,7 @@ int main(void)
 	unsetenv("AURORA_SEP_FDE_STATE_DIR");
 	unsetenv("AURORA_SEP_FDE_LOCK_TIMEOUT_MS");
 	CHECK(strcmp(fde_resolve_state_dir(buf, sizeof(buf)), FDE_STATE_DIR_DEFAULT) == 0,
-	      "default state dir resolves to /var/lib/aurora-sep/fde-state");
+	      "default state dir resolves to /run/cryptsetup/aurora-sep");
 	setenv("AURORA_SEP_FDE_STATE_DIR", "/custom/lock/dir", 1);
 	CHECK(strcmp(fde_resolve_state_dir(buf, sizeof(buf)), "/custom/lock/dir") == 0,
 	      "AURORA_SEP_FDE_STATE_DIR overrides default state dir");

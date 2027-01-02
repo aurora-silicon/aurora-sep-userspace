@@ -422,6 +422,7 @@ static const char *errname(int r)
 	case -ETIMEDOUT: return "timed out waiting for lock (another aurora-sep process may be running "
 				"or waiting at a password prompt)";
 	case -EDEADLK: return "lock ordering conflict";
+	case -ENOLCK: return "could not open the lock file";
 	case -EMFILE: return "too many volumes to lock at once";
 	default: return strerror(-r);
 	}

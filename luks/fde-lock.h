@@ -19,7 +19,7 @@
  *      rewriting the registered volumes list; never acquires any other lock.
  *
  * Both tools resolve the same default state directory
- * (/var/lib/aurora-sep/fde-state, overridable via AURORA_SEP_FDE_STATE_DIR
+ * (/run/cryptsetup/aurora-sep, overridable via AURORA_SEP_FDE_STATE_DIR
  * for non-setuid callers; all concurrent tools on the same host must share
  * the same state directory to exclude each other).
  *
@@ -34,7 +34,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FDE_STATE_DIR_DEFAULT		"/var/lib/aurora-sep/fde-state"
+#define FDE_STATE_DIR_DEFAULT		"/run/cryptsetup/aurora-sep"
 #define FDE_LOCK_TIMEOUT_DEFAULT_MS	30000u
 #define FDE_LOCK_TIMEOUT_PASSWD_HOOK_MS	10000u
 #define FDE_LOCK_TIMEOUT_MIN_MS		50u
