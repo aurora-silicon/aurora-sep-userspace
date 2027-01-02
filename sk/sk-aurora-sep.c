@@ -15,19 +15,22 @@
  *   ECDSA-P256( SHA-256( SHA-256(application) || flags || counter || SHA-256(data) ) )
  * The enclave signs that outer digest.
  *
- * User presence: on a kernel with /dev/sep-key version 2+, a key that asks for
- * presence or verification (the default for ecdsa-sk keys) gets an access
- * policy the enclave enforces, as macOS's SecAccessControl flags do. The
- * enclave then refuses every signature without a fresh Touch ID match, which
- * the kernel runs inside the sign call. AURORA_SEP_SK_POLICY at enrolment
- * picks the policy:
- *   presence     Touch ID or the password (.userPresence; the default).
- *                Nothing stands in for it: until the kernel offers it, an
- *                unset policy fails the enrolment.
+ * User presence: a key that asks for presence or verification (the default for
+ * ecdsa-sk keys) gets an access policy the Secure Enclave enforces, as macOS's
+ * SecAccessControl flags do. AURORA_SEP_SK_POLICY at enrolment picks it:
+ *   presence     Touch ID or your login password (.userPresence;
+ *                the default). Created under the caller's own user key bag via
+ *                SEP_KEY_CREATE_USER on /dev/sep-key version 4 with
+ *                SEP_KEY_FEATURE_PASSWORD. When Touch ID fails, is locked out,
+ *                or times out, the provider returns SSH_SK_ERR_PIN_REQUIRED so
+ *                OpenSSH can prompt for the login password and sign via
+ *                SEP_KEY_SIGN_PASSWORD. Nothing stands in for it when absent.
  *   current-set  only the fingers enrolled now (.biometryCurrentSet);
- *                enrolling or removing a finger makes the key unusable
- *   any          any enrolled finger, now or later (.biometryAny)
- *   passcode     the password only (.devicePasscode)
+ *                enrolling or removing a finger makes the key unusable.
+ *                Created via SEP_KEY_CREATE (root only on current kernels).
+ *   any          any enrolled finger, now or later (.biometryAny).
+ *                Created via SEP_KEY_CREATE (root only on current kernels).
+ *   passcode     password only (.devicePasscode; reserved).
  * An explicit or unknown policy, or one the kernel does not offer, fails the
  * enrolment without weakening. On a version 1 kernel (no enclave-enforced
  * policies offered), creating a new key that asks for presence or verification
@@ -93,21 +96,55 @@ static int sha256(const void *a, size_t alen, uint8_t out[32])
 #define SEP_HANDLE_BIOMETRY	0x01
 #define SEP_HANDLE_BIOMETRY_ANY	0x02
 #define SEP_HANDLE_USER_BAG	0x04
+#define SEP_HANDLE_USER_PLAIN	0x08
+#define SEP_BAG_MIN_UID		10u
+
+static uint32_t get_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int valid_v1_handle(const uint8_t *h, size_t len)
+{
+	return len > SEP_HANDLE_HDR_V1 && len <= SEP_KEY_HANDLE_MAX &&
+	       memcmp(h, "SEPK", 4) == 0 && h[4] == 1 &&
+	       h[6] == 0 && h[7] == 0 &&
+	       get_le32(h + 8) == len - SEP_HANDLE_HDR_V1;
+}
+
+static int is_v2_handle(const uint8_t *h, size_t len)
+{
+	return len >= 5 && memcmp(h, "SEPK", 4) == 0 && h[4] == 2;
+}
+
+/*
+ * Exact v2 gated user-bag header ("SEPK", 2, 0x04, 0, 0, blob_len, uid, blob)
+ * for the calling user. Refuses plain user-bag handles (0x0c), non-zero
+ * reserved bytes, mismatched lengths, and handles stamped for another uid.
+ */
+static int user_presence_handle(const uint8_t *h, size_t len)
+{
+	return len > SEP_HANDLE_HDR_V2 && len <= SEP_KEY_HANDLE_MAX &&
+	       memcmp(h, "SEPK", 4) == 0 && h[4] == 2 &&
+	       h[5] == SEP_HANDLE_USER_BAG &&
+	       h[6] == 0 && h[7] == 0 &&
+	       get_le32(h + 8) == len - SEP_HANDLE_HDR_V2 &&
+	       get_le32(h + 12) == (uint32_t)geteuid();
+}
 
 /*
  * Whether the handle carries an access-control policy the Secure Enclave
  * enforces itself, so no host presence check is needed:
  *   v1 header ("SEPK", 1, flags, ...): bit 0 (biometric ACL)
- *   v2 header ("SEPK", 2, flags, ...): bit 2 only (gated user-bag ACL)
+ *   v2 header ("SEPK", 2, 0x04, ...): gated user-bag ACL for this user
  */
 static int enclave_enforced(const uint8_t *handle, size_t len)
 {
-	if (len <= SEP_HANDLE_HDR_V1 || memcmp(handle, "SEPK", 4) != 0)
-		return 0;
-	if (handle[4] == 1)
+	if (user_presence_handle(handle, len))
+		return 1;
+	if (valid_v1_handle(handle, len))
 		return (handle[5] & SEP_HANDLE_BIOMETRY) != 0;
-	if (handle[4] == 2)
-		return len > SEP_HANDLE_HDR_V2 && handle[5] == SEP_HANDLE_USER_BAG;
 	return 0;
 }
 
@@ -145,10 +182,14 @@ static int device_error(int err)
 }
 
 /*
- * Query SEP_KEY_CREATE_* bits the kernel accepts. Returns 0 on success
+ * Query SEP_KEY_CREATE_* policies the kernel can enforce. Returns 0 on success
  * (*offered is 0 on a version 1 kernel or when SEP_KEY_GET_INFO is not
  * supported), or an SSH_SK_ERR_* code if /dev/sep-key could not be opened or
  * queried.
+ *
+ * Real kernels never accept USER_PRESENCE or DEVICE_PASSCODE on SEP_KEY_CREATE;
+ * user-presence keys exist only through SEP_KEY_CREATE_USER when version >= 4
+ * and info.features carries SEP_KEY_FEATURE_PASSWORD.
  */
 static int backend_create_flags(uint32_t *offered)
 {
@@ -163,7 +204,10 @@ static int backend_create_flags(uint32_t *offered)
 		if (errno != ENOTTY && errno != EINVAL)
 			ret = device_error(errno);
 	} else if (info.version >= 2) {
-		*offered = info.flags_supported;
+		*offered = info.flags_supported &
+			   (SEP_KEY_CREATE_BIOMETRY_CURRENT_SET | SEP_KEY_CREATE_BIOMETRY_ANY);
+		if (info.version >= 4 && (info.features & SEP_KEY_FEATURE_PASSWORD))
+			*offered |= SEP_KEY_CREATE_USER_PRESENCE;
 	}
 	close(fd);
 	return ret;
@@ -180,24 +224,114 @@ static int backend_create_flags(uint32_t *offered)
  */
 static int handle_matches_policy(uint32_t requested, const uint8_t *handle, size_t len)
 {
-	if (len <= SEP_HANDLE_HDR_V1 || memcmp(handle, "SEPK", 4) != 0)
-		return 0;
 	switch (requested) {
 	case 0:
-		return handle[4] == 1 && handle[5] == 0;
+		return valid_v1_handle(handle, len) && handle[5] == 0;
 	case SEP_KEY_CREATE_BIOMETRY_CURRENT_SET:
-		return handle[4] == 1 && handle[5] == SEP_HANDLE_BIOMETRY;
+		return valid_v1_handle(handle, len) && handle[5] == SEP_HANDLE_BIOMETRY;
 	case SEP_KEY_CREATE_BIOMETRY_ANY:
-		return handle[4] == 1 &&
+		return valid_v1_handle(handle, len) &&
 		       handle[5] == (SEP_HANDLE_BIOMETRY | SEP_HANDLE_BIOMETRY_ANY);
 	case SEP_KEY_CREATE_USER_PRESENCE:
-		return handle[4] == 2 && enclave_enforced(handle, len);
+		return user_presence_handle(handle, len);
 	case SEP_KEY_CREATE_DEVICE_PASSCODE:
-		return handle[4] == 2 && len > SEP_HANDLE_HDR_V2 &&
-		       handle[5] == SEP_HANDLE_USER_BAG;
 	default:
 		return 0;
 	}
+}
+
+static int backend_create_user(int fd, uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle,
+			       size_t *handle_len)
+{
+	struct sep_key_create_user *ureq;
+	int ret;
+
+	ureq = calloc(1, sizeof(*ureq));
+	if (!ureq)
+		return SSH_SK_ERR_GENERAL;
+	ureq->flags = SEP_KEY_CREATE_USER_PRESENCE;
+	ureq->uid = (uint32_t)geteuid();
+	if (ioctl(fd, SEP_KEY_CREATE_USER, ureq) != 0) {
+		int err = errno;
+
+		dbg("SEP_KEY_CREATE_USER: %s", strerror(err));
+		switch (err) {
+		case EINVAL:
+			if (ureq->uid < SEP_BAG_MIN_UID) {
+				say("cannot create a presence key for uid %u: per-user Secure "
+				    "Enclave key bags exist only for regular user accounts "
+				    "(uid >= %u); run as your own user, or set "
+				    "AURORA_SEP_SK_POLICY=current-set or any as root",
+				    ureq->uid, SEP_BAG_MIN_UID);
+				ret = SSH_SK_ERR_UNSUPPORTED;
+			} else {
+				say("invalid Secure Enclave user-bag key request for uid %u",
+				    ureq->uid);
+				ret = SSH_SK_ERR_GENERAL;
+			}
+			break;
+		case EPERM:
+			say("not allowed to create a key under uid %u's Secure Enclave user key bag",
+			    ureq->uid);
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case ENOTTY:
+		case EOPNOTSUPP:
+			say("this kernel does not support per-user Secure Enclave key bags");
+			ret = SSH_SK_ERR_UNSUPPORTED;
+			break;
+		case ENOENT:
+			say("no Secure Enclave user key bag exists for uid %u (create and unlock "
+			    "your user key bag first)", ureq->uid);
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case EACCES:
+		case EKEYREJECTED:
+			say("your Secure Enclave user key bag is locked (log in again to unlock it)");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case EIO:
+			say("the Secure Enclave could not create a key under uid %u's user key bag: "
+			    "no user key bag exists for this account or the bag is locked (log in "
+			    "again to unlock it)", ureq->uid);
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case ENODEV:
+			say("the Secure Enclave key store is not ready");
+			ret = SSH_SK_ERR_DEVICE_NOT_FOUND;
+			break;
+		default:
+			say("the Secure Enclave could not create a presence key under uid %u's "
+			    "user key bag (%s)", ureq->uid, strerror(err));
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		}
+		goto out;
+	}
+	if (ureq->handle_len == 0 || ureq->handle_len > SEP_KEY_HANDLE_MAX ||
+	    ureq->public_key[0] != 0x04) {
+		ret = SSH_SK_ERR_GENERAL;
+		goto out;
+	}
+	if (!handle_matches_policy(SEP_KEY_CREATE_USER_PRESENCE, ureq->handle, ureq->handle_len)) {
+		say("refusing key handle: kernel did not enforce the requested enclave policy (0x%x)",
+		    SEP_KEY_CREATE_USER_PRESENCE);
+		ret = SSH_SK_ERR_UNSUPPORTED;
+		goto out;
+	}
+	*handle = malloc(ureq->handle_len);
+	if (!*handle) {
+		ret = SSH_SK_ERR_GENERAL;
+		goto out;
+	}
+	memcpy(*handle, ureq->handle, ureq->handle_len);
+	*handle_len = ureq->handle_len;
+	memcpy(pub, ureq->public_key, SEP_KEY_PUB_LEN);
+	ret = 0;
+out:
+	OPENSSL_cleanse(ureq, sizeof(*ureq));
+	free(ureq);
+	return ret;
 }
 
 static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t *handle_len,
@@ -209,6 +343,11 @@ static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t
 	fd = open_device();
 	if (fd < 0)
 		return device_error(errno);
+	if (flags == SEP_KEY_CREATE_USER_PRESENCE) {
+		ret = backend_create_user(fd, pub, handle, handle_len);
+		close(fd);
+		return ret;
+	}
 	req = calloc(1, sizeof(*req));
 	if (!req) {
 		close(fd);
@@ -216,8 +355,29 @@ static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t
 	}
 	req->flags = flags;
 	if (ioctl(fd, SEP_KEY_CREATE, req) != 0) {
-		ret = device_error(errno);
-		dbg("SEP_KEY_CREATE: %s", strerror(errno));
+		int err = errno;
+
+		dbg("SEP_KEY_CREATE: %s", strerror(err));
+		switch (err) {
+		case EPERM:
+			say("this kernel lets only root create current-set, any, or "
+			    "no-touch-required keys; use the default presence policy "
+			    "(under your user key bag) or run as root");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case EOPNOTSUPP:
+			say("this kernel does not support key policy 0x%x", flags);
+			ret = SSH_SK_ERR_UNSUPPORTED;
+			break;
+		case ENODEV:
+			say("the Secure Enclave key store or Touch ID is not ready");
+			ret = SSH_SK_ERR_DEVICE_NOT_FOUND;
+			break;
+		default:
+			say("the Secure Enclave could not create the key (%s)", strerror(err));
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		}
 		goto out;
 	}
 	if (req->handle_len == 0 || req->handle_len > SEP_KEY_HANDLE_MAX ||
@@ -247,14 +407,115 @@ out:
 	return ret;
 }
 
+static int backend_sign_password(const uint8_t *handle, size_t handle_len,
+				 const uint8_t digest[32], uint8_t *der, size_t *der_len,
+				 const char *pin)
+{
+	struct sep_key_sign_password *pw = NULL;
+	size_t n;
+	int fd, ioctl_rc, err, ret = SSH_SK_ERR_GENERAL;
+
+	if (!*pin) {
+		say("empty password refused");
+		return SSH_SK_ERR_PIN_REQUIRED;
+	}
+	n = strnlen(pin, SEP_KEY_PASSWORD_MAX + 1);
+	if (n > SEP_KEY_PASSWORD_MAX) {
+		say("password is too long (maximum %u bytes)", (unsigned)SEP_KEY_PASSWORD_MAX);
+		return SSH_SK_ERR_GENERAL;
+	}
+	fd = open_device();
+	if (fd < 0)
+		return device_error(errno);
+	pw = calloc(1, sizeof(*pw));
+	if (!pw) {
+		close(fd);
+		return SSH_SK_ERR_GENERAL;
+	}
+	pw->sign.handle_len = (uint32_t)handle_len;
+	memcpy(pw->sign.handle, handle, handle_len);
+	memcpy(pw->sign.digest, digest, 32);
+	pw->password.len = (uint32_t)n;
+	memcpy(pw->password.bytes, pin, n);
+
+	ioctl_rc = ioctl(fd, SEP_KEY_SIGN_PASSWORD, pw);
+	err = errno;
+	OPENSSL_cleanse(&pw->password, sizeof(pw->password));
+
+	if (ioctl_rc != 0) {
+		dbg("SEP_KEY_SIGN_PASSWORD: %s", strerror(err));
+		switch (err) {
+		case EACCES:
+			say("the Secure Enclave refused the password (wrong password, password "
+			    "lockout, or user key bag missing/locked)");
+			/*
+			 * Maps to SSH_ERR_KEY_WRONG_PASSPHRASE in OpenSSH (matching sk-usbhid.c
+			 * on FIDO_ERR_PIN_INVALID). Both ssh and ssh-agent guard retry on
+			 * (!retried && pin == NULL), so this ends cleanly without looping.
+			 */
+			ret = SSH_SK_ERR_PIN_REQUIRED;
+			break;
+		case EKEYREJECTED:
+			say("the Secure Enclave refused this key: your user key bag is locked "
+			    "(log in again to unlock it) or the key was made on another Mac or "
+			    "Linux install");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case ENOENT:
+			say("no Secure Enclave user key bag exists for your account");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case EPERM:
+			say("this key belongs to another user's Secure Enclave key bag");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case ENOTTY:
+		case EOPNOTSUPP:
+			say("this kernel does not support password signing for Secure Enclave keys");
+			ret = SSH_SK_ERR_UNSUPPORTED;
+			break;
+		case ENODEV:
+			say("the Secure Enclave key store is not ready");
+			ret = SSH_SK_ERR_DEVICE_NOT_FOUND;
+			break;
+		case ETIMEDOUT:
+			say("the Secure Enclave timed out");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		default:
+			say("the Secure Enclave could not sign with the password (%s)",
+			    strerror(err));
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		}
+		goto out;
+	}
+	if (pw->sign.sig_len == 0 || pw->sign.sig_len > SEP_KEY_SIG_MAX) {
+		ret = SSH_SK_ERR_GENERAL;
+		goto out;
+	}
+	memcpy(der, pw->sign.signature, pw->sign.sig_len);
+	*der_len = pw->sign.sig_len;
+	ret = 0;
+out:
+	OPENSSL_cleanse(pw, sizeof(*pw));
+	free(pw);
+	close(fd);
+	return ret;
+}
+
 static int backend_sign(const uint8_t *handle, size_t handle_len, const uint8_t digest[32],
-			uint8_t *der, size_t *der_len)
+			uint8_t *der, size_t *der_len, const char *pin)
 {
 	struct sep_key_sign *req;
-	int fd, ret;
+	int fd, ret, is_user;
 
 	if (handle_len == 0 || handle_len > SEP_KEY_HANDLE_MAX)
 		return SSH_SK_ERR_GENERAL;
+	is_user = user_presence_handle(handle, handle_len);
+	if (is_user && pin != NULL)
+		return backend_sign_password(handle, handle_len, digest, der, der_len, pin);
+
 	fd = open_device();
 	if (fd < 0)
 		return device_error(errno);
@@ -267,12 +528,73 @@ static int backend_sign(const uint8_t *handle, size_t handle_len, const uint8_t 
 	memcpy(req->handle, handle, handle_len);
 	memcpy(req->digest, digest, 32);
 	if (ioctl(fd, SEP_KEY_SIGN, req) != 0) {
-		if (errno == EACCES)
-			say("no Touch ID match; the Secure Enclave did not sign");
-		else if (errno == ETIMEDOUT)
-			say("no touch in time; the Secure Enclave did not sign");
-		ret = device_error(errno);
-		dbg("SEP_KEY_SIGN: %s", strerror(errno));
+		int err = errno;
+
+		dbg("SEP_KEY_SIGN: %s", strerror(err));
+		switch (err) {
+		case ETIMEDOUT:
+			if (is_user) {
+				say("Touch ID timed out (no touch in time); enter your login "
+				    "password at the PIN prompt");
+				ret = SSH_SK_ERR_PIN_REQUIRED;
+			} else {
+				say("Touch ID timed out (no touch in time); the Secure Enclave "
+				    "did not sign");
+				ret = SSH_SK_ERR_GENERAL;
+			}
+			break;
+		case EACCES:
+			if (is_user) {
+				say("Touch ID did not match, is locked out, or is not ready for "
+				    "your user key bag; enter your login password at the PIN "
+				    "prompt");
+				ret = SSH_SK_ERR_PIN_REQUIRED;
+			} else {
+				say("no Touch ID match or Touch ID is locked out; the Secure "
+				    "Enclave did not sign");
+				ret = SSH_SK_ERR_GENERAL;
+			}
+			break;
+		case EKEYREJECTED:
+			if (is_user)
+				say("the Secure Enclave refused this key: your user key bag is "
+				    "locked (log in again to unlock it) or the key was made on "
+				    "another Mac or Linux install");
+			else
+				say("the Secure Enclave refused this key: it was made on another "
+				    "Mac or by an earlier Linux install");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case ENOENT:
+			say("no Secure Enclave user key bag exists for your account");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case EPERM:
+			say("this key belongs to another user's Secure Enclave key bag");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case ECANCELED:
+			say("Touch ID request was cancelled");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case EBUSY:
+		case EAGAIN:
+			say("Touch ID sensor is busy with another request; try again");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case EINTR:
+			say("Touch ID request was interrupted");
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		case ENODEV:
+			say("the Secure Enclave key store or Touch ID is not ready");
+			ret = SSH_SK_ERR_DEVICE_NOT_FOUND;
+			break;
+		default:
+			say("the Secure Enclave did not sign (%s)", strerror(err));
+			ret = SSH_SK_ERR_GENERAL;
+			break;
+		}
 		goto out;
 	}
 	if (req->sig_len == 0 || req->sig_len > SEP_KEY_SIG_MAX) {
@@ -283,6 +605,7 @@ static int backend_sign(const uint8_t *handle, size_t handle_len, const uint8_t 
 	*der_len = req->sig_len;
 	ret = 0;
 out:
+	OPENSSL_cleanse(req, sizeof(*req));
 	free(req);
 	close(fd);
 	return ret;
@@ -341,7 +664,7 @@ out:
 }
 
 static int backend_sign(const uint8_t *handle, size_t handle_len, const uint8_t digest[32],
-			uint8_t *der, size_t *der_len)
+			uint8_t *der, size_t *der_len, const char *pin)
 {
 	OSSL_PARAM_BLD *bld = NULL;
 	OSSL_PARAM *params = NULL;
@@ -351,6 +674,7 @@ static int backend_sign(const uint8_t *handle, size_t handle_len, const uint8_t 
 	size_t len = SEP_KEY_SIG_MAX;
 	int ret = SSH_SK_ERR_GENERAL;
 
+	(void)pin;
 	if (getenv("AURORA_SEP_SK_TEST_REJECT"))
 		return SSH_SK_ERR_GENERAL; /* stands in for EKEYREJECTED */
 	if (handle_len != TEST_HANDLE_LEN || memcmp(handle, "TSTK", 4) != 0)
@@ -614,20 +938,34 @@ SK_EXPORT int sk_sign(uint32_t alg, const uint8_t *data, size_t data_len,
 	size_t der_len = 0;
 	int ret;
 
-	(void)pin;
 	(void)options;
 	if (!sign_response || !application || !key_handle)
 		return SSH_SK_ERR_GENERAL;
 	*sign_response = NULL;
 	if (alg != SSH_SK_ECDSA)
 		return SSH_SK_ERR_UNSUPPORTED;
+	if (is_v2_handle(key_handle, key_handle_len) &&
+	    !user_presence_handle(key_handle, key_handle_len)) {
+		if (key_handle_len > SEP_HANDLE_HDR_V2 &&
+		    key_handle_len <= SEP_KEY_HANDLE_MAX &&
+		    key_handle[5] == SEP_HANDLE_USER_BAG &&
+		    key_handle[6] == 0 && key_handle[7] == 0 &&
+		    get_le32(key_handle + 8) == key_handle_len - SEP_HANDLE_HDR_V2)
+			say("this key belongs to uid %u's Secure Enclave key bag (running as uid %u)",
+			    get_le32(key_handle + 12), (unsigned)geteuid());
+		else
+			say("refusing malformed or non-gated version 2 Secure Enclave key handle");
+		return SSH_SK_ERR_UNSUPPORTED;
+	}
 	if (flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) {
 		if (enclave_enforced(key_handle, key_handle_len)) {
 			const char *mode = getenv("AURORA_SEP_SK_PRESENCE");
 
 			if (mode && strcmp(mode, "deny") == 0)
 				return SSH_SK_ERR_GENERAL;
-			say("touch Touch ID to sign with your Secure Enclave key (%s)", application);
+			if (!(user_presence_handle(key_handle, key_handle_len) && pin != NULL))
+				say("touch Touch ID to sign with your Secure Enclave key (%s)",
+				    application);
 		} else if (ask_presence(application) != 0) {
 			return SSH_SK_ERR_GENERAL;
 		}
@@ -644,7 +982,7 @@ SK_EXPORT int sk_sign(uint32_t alg, const uint8_t *data, size_t data_len,
 	if (sha256(signed_data, sizeof(signed_data), digest) != 0)
 		return SSH_SK_ERR_GENERAL;
 
-	ret = backend_sign(key_handle, key_handle_len, digest, der, &der_len);
+	ret = backend_sign(key_handle, key_handle_len, digest, der, &der_len, pin);
 	if (ret != 0)
 		return ret;
 	resp = calloc(1, sizeof(*resp));
