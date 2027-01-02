@@ -3,10 +3,20 @@
  * LD_PRELOAD fake /dev/sep-key device for hermetic tests of the production
  * libaurora-sep-sk.so binary.
  *
- * Intercepts open/ioctl/close only for the path in AURORA_SEP_SK_DEVICE,
- * generates ephemeral P-256 keys in memory at test time, and never touches
- * real /dev/sep-key, /var/lib/aurora-sep*, or any biometric service.
- * Never installed.
+ * Matches the kernel's drivers/soc/apple/key.rs ABI and access rules:
+ * - SEP_KEY_GET_INFO reports version, flags_supported (3 on v2+, 0 on v1),
+ *   and features (SEP_KEY_FEATURE_PASSWORD on v4).
+ * - SEP_KEY_CREATE is root-only (CAP_SYS_ADMIN / euid 0, else EPERM) and never
+ *   accepts SEP_KEY_CREATE_USER_PRESENCE or SEP_KEY_CREATE_DEVICE_PASSCODE
+ *   (EOPNOTSUPP).
+ * - SEP_KEY_CREATE_USER requires version >= 4, FEATURE_PASSWORD, root or
+ *   euid == req.uid (else EPERM), and uid >= 10 (MIN_UID, else EINVAL).
+ * - SEP_KEY_SIGN and SEP_KEY_SIGN_PASSWORD on v2 handles require root or
+ *   euid == handle_uid (else EPERM).
+ *
+ * Generates ephemeral P-256 keys in memory at test time, never logs password
+ * bytes, and never touches real /dev/sep-key, /var/lib/aurora-sep*, or any
+ * biometric service. Never installed.
  */
 
 #define _GNU_SOURCE
@@ -23,6 +33,7 @@
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/param_build.h>
@@ -35,6 +46,9 @@
 #define BLOB_LEN (32 + SEP_KEY_PUB_LEN)
 #define HANDLE_HDR_V1 12
 #define HANDLE_HDR_V2 16
+#define HANDLE_USER_BAG 0x04
+#define HANDLE_USER_PLAIN 0x08
+#define BAG_MIN_UID 10u
 
 static volatile sig_atomic_t fake_fds[MAX_TRACKED_FD];
 
@@ -42,6 +56,7 @@ static int (*real_open_fn)(const char *, int, ...);
 static int (*real_open64_fn)(const char *, int, ...);
 static int (*real_ioctl_fn)(int, unsigned long, ...);
 static int (*real_close_fn)(int);
+static uid_t (*real_geteuid_fn)(void);
 
 static void resolve_syms(void)
 {
@@ -53,6 +68,8 @@ static void resolve_syms(void)
 		real_ioctl_fn = dlsym(RTLD_NEXT, "ioctl");
 	if (!real_close_fn)
 		real_close_fn = dlsym(RTLD_NEXT, "close");
+	if (!real_geteuid_fn)
+		real_geteuid_fn = dlsym(RTLD_NEXT, "geteuid");
 }
 
 static uint32_t env_u32(const char *name, uint32_t fallback)
@@ -60,6 +77,25 @@ static uint32_t env_u32(const char *name, uint32_t fallback)
 	const char *v = getenv(name);
 
 	return (v && *v) ? (uint32_t)strtoul(v, NULL, 0) : fallback;
+}
+
+static uint32_t fake_euid(void)
+{
+	const char *v = getenv("AURORA_SEP_SK_FAKE_EUID");
+
+	resolve_syms();
+	if (v && *v)
+		return (uint32_t)strtoul(v, NULL, 0);
+	return (uint32_t)real_geteuid_fn();
+}
+
+static int fake_is_admin(void)
+{
+	const char *v = getenv("AURORA_SEP_SK_FAKE_ADMIN");
+
+	if (v && *v)
+		return atoi(v) != 0;
+	return fake_euid() == 0;
 }
 
 static int parse_errno(const char *name)
@@ -88,6 +124,16 @@ static int parse_errno(const char *name)
 		return ETIMEDOUT;
 	if (strcmp(v, "EKEYREJECTED") == 0)
 		return EKEYREJECTED;
+	if (strcmp(v, "EOPNOTSUPP") == 0)
+		return EOPNOTSUPP;
+	if (strcmp(v, "ECANCELED") == 0)
+		return ECANCELED;
+	if (strcmp(v, "EBUSY") == 0)
+		return EBUSY;
+	if (strcmp(v, "EAGAIN") == 0)
+		return EAGAIN;
+	if (strcmp(v, "EINTR") == 0)
+		return EINTR;
 	return atoi(v);
 }
 
@@ -163,57 +209,47 @@ static uint32_t get_le32(const uint8_t *p)
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint32_t fake_version(void)
+{
+	return env_u32("AURORA_SEP_SK_FAKE_VERSION", 4);
+}
+
+static uint32_t fake_features(uint32_t ver)
+{
+	return env_u32("AURORA_SEP_SK_FAKE_FEATURES",
+		       ver >= 4 ? SEP_KEY_FEATURE_PASSWORD : 0);
+}
+
 static int fake_get_info(struct sep_key_info *info)
 {
 	int err = parse_errno("AURORA_SEP_SK_FAKE_INFO_ERRNO");
+	uint32_t ver;
 
 	if (err) {
 		errno = err;
 		return -1;
 	}
+	ver = fake_version();
 	memset(info, 0, sizeof(*info));
-	info->version = env_u32("AURORA_SEP_SK_FAKE_VERSION", 2);
-	info->flags_supported = env_u32("AURORA_SEP_SK_FAKE_OFFER", 3);
+	info->version = ver;
+	info->flags_supported = env_u32("AURORA_SEP_SK_FAKE_OFFER", ver >= 2 ? 3 : 0);
 	info->handle_max = SEP_KEY_HANDLE_MAX;
+	info->features = fake_features(ver);
 	return 0;
 }
 
-static int fake_create(struct sep_key_create *req)
+static int emit_handle(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t handle[SEP_KEY_HANDLE_MAX],
+		       uint32_t *handle_len, uint8_t hver, uint8_t hflags, uint32_t uid)
 {
-	uint32_t ver = env_u32("AURORA_SEP_SK_FAKE_VERSION", 2);
-	uint32_t offer = ver >= 2 ? env_u32("AURORA_SEP_SK_FAKE_OFFER", 3) : 0;
 	const char *override = getenv("AURORA_SEP_SK_FAKE_HANDLE_OVERRIDE");
 	EVP_PKEY *pkey = NULL;
 	BIGNUM *priv = NULL;
-	size_t publen = 0, hdr_len = HANDLE_HDR_V1;
+	size_t publen = 0;
+	size_t hdr_len = (hver == 2) ? HANDLE_HDR_V2 : HANDLE_HDR_V1;
 	uint8_t magic[4] = { 'S', 'E', 'P', 'K' };
-	uint8_t hver = 1, hflags = 0;
-
-	log_event("create flags=0x%x\n", req->flags);
-
-	if ((req->flags & ~0xfu) != 0 || (req->flags & (req->flags - 1)) != 0) {
-		errno = EINVAL;
-		return -1;
-	}
-	if (req->flags != 0 && (offer & req->flags) != req->flags) {
-		errno = EOPNOTSUPP;
-		return -1;
-	}
-
-	if (req->flags == 0) {
-		hver = 1;
-		hflags = 0x00;
-	} else if (req->flags == SEP_KEY_CREATE_BIOMETRY_CURRENT_SET) {
-		hver = 1;
-		hflags = 0x01;
-	} else if (req->flags == SEP_KEY_CREATE_BIOMETRY_ANY) {
-		hver = 1;
-		hflags = 0x03;
-	} else {
-		hver = 2;
-		hflags = 0x04;
-		hdr_len = HANDLE_HDR_V2;
-	}
+	uint8_t res0 = 0;
+	uint32_t blob_len = BLOB_LEN;
+	int truncated = 0;
 
 	if (override && *override) {
 		if (strcmp(override, "plain") == 0) {
@@ -230,21 +266,25 @@ static int fake_create(struct sep_key_create *req)
 			hdr_len = HANDLE_HDR_V1;
 		} else if (strcmp(override, "user-bag") == 0) {
 			hver = 2;
-			hflags = 0x04;
+			hflags = HANDLE_USER_BAG;
 			hdr_len = HANDLE_HDR_V2;
 		} else if (strcmp(override, "user-plain") == 0) {
 			hver = 2;
-			hflags = 0x0c;
+			hflags = HANDLE_USER_BAG | HANDLE_USER_PLAIN;
 			hdr_len = HANDLE_HDR_V2;
+		} else if (strcmp(override, "wrong-uid") == 0) {
+			hver = 2;
+			hflags = HANDLE_USER_BAG;
+			hdr_len = HANDLE_HDR_V2;
+			uid = uid + 1;
+		} else if (strcmp(override, "bad-reserved") == 0) {
+			res0 = 1;
+		} else if (strcmp(override, "bad-blob-len") == 0) {
+			blob_len = BLOB_LEN - 1;
 		} else if (strcmp(override, "bad-magic") == 0) {
 			memcpy(magic, "BAD!", 4);
-			hver = 1;
-			hflags = 0x01;
-			hdr_len = HANDLE_HDR_V1;
 		} else if (strcmp(override, "truncated") == 0) {
-			hver = 1;
-			hflags = 0x01;
-			hdr_len = HANDLE_HDR_V1;
+			truncated = 1;
 		}
 	}
 
@@ -254,7 +294,7 @@ static int fake_create(struct sep_key_create *req)
 		return -1;
 	}
 	if (!EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY,
-					     req->public_key, SEP_KEY_PUB_LEN, &publen) ||
+					     pub, SEP_KEY_PUB_LEN, &publen) ||
 	    publen != SEP_KEY_PUB_LEN ||
 	    !EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY, &priv)) {
 		BN_clear_free(priv);
@@ -263,39 +303,129 @@ static int fake_create(struct sep_key_create *req)
 		return -1;
 	}
 
-	memset(req->handle, 0, sizeof(req->handle));
-	memcpy(req->handle, magic, 4);
-	req->handle[4] = hver;
-	req->handle[5] = hflags;
-	if (override && strcmp(override, "truncated") == 0) {
-		put_le32(req->handle + 8, 0);
-		req->handle_len = HANDLE_HDR_V1;
+	memset(handle, 0, SEP_KEY_HANDLE_MAX);
+	memcpy(handle, magic, 4);
+	handle[4] = hver;
+	handle[5] = hflags;
+	handle[6] = res0;
+	handle[7] = 0;
+	if (truncated) {
+		put_le32(handle + 8, 0);
+		if (hdr_len == HANDLE_HDR_V2)
+			put_le32(handle + 12, uid);
+		*handle_len = (uint32_t)hdr_len;
 		BN_clear_free(priv);
 		EVP_PKEY_free(pkey);
 		return 0;
 	}
-	put_le32(req->handle + 8, BLOB_LEN);
+	put_le32(handle + 8, blob_len);
 	if (hdr_len == HANDLE_HDR_V2)
-		put_le32(req->handle + 12, 1000);
-	if (BN_bn2binpad(priv, req->handle + hdr_len, 32) != 32) {
+		put_le32(handle + 12, uid);
+	if (BN_bn2binpad(priv, handle + hdr_len, 32) != 32) {
 		BN_clear_free(priv);
 		EVP_PKEY_free(pkey);
 		errno = EIO;
 		return -1;
 	}
-	memcpy(req->handle + hdr_len + 32, req->public_key, SEP_KEY_PUB_LEN);
-	req->handle_len = (uint32_t)(hdr_len + BLOB_LEN);
+	memcpy(handle + hdr_len + 32, pub, SEP_KEY_PUB_LEN);
+	*handle_len = (uint32_t)(hdr_len + BLOB_LEN);
 
 	BN_clear_free(priv);
 	EVP_PKEY_free(pkey);
 	return 0;
 }
 
-static int fake_sign(struct sep_key_sign *req)
+static int fake_create(struct sep_key_create *req)
 {
-	int err = parse_errno("AURORA_SEP_SK_FAKE_SIGN_ERRNO");
-	size_t hdr_len;
-	const uint8_t *blob;
+	uint32_t ver = fake_version();
+	uint32_t offer = ver >= 2 ? env_u32("AURORA_SEP_SK_FAKE_OFFER", 3) : 0;
+	int err = parse_errno("AURORA_SEP_SK_FAKE_CREATE_ERRNO");
+	uint8_t hflags = 0;
+
+	log_event("create flags=0x%x\n", req->flags);
+
+	/* may_create_machine_key: root / CAP_SYS_ADMIN only. */
+	if (!fake_is_admin() && fake_euid() != 0) {
+		errno = EPERM;
+		return -1;
+	}
+	if (err) {
+		errno = err;
+		return -1;
+	}
+	if ((req->flags & ~0xfu) != 0 || (req->flags & (req->flags - 1)) != 0 ||
+	    req->reserved[0] || req->reserved[1] || req->reserved[2]) {
+		errno = EINVAL;
+		return -1;
+	}
+	/* Real kernels never accept USER_PRESENCE or DEVICE_PASSCODE on CREATE. */
+	if (req->flags == SEP_KEY_CREATE_USER_PRESENCE ||
+	    req->flags == SEP_KEY_CREATE_DEVICE_PASSCODE) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	if (req->flags != 0 && (offer & req->flags) != req->flags) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+
+	if (req->flags == SEP_KEY_CREATE_BIOMETRY_CURRENT_SET)
+		hflags = 0x01;
+	else if (req->flags == SEP_KEY_CREATE_BIOMETRY_ANY)
+		hflags = 0x03;
+
+	return emit_handle(req->public_key, req->handle, &req->handle_len, 1, hflags, 0);
+}
+
+static int fake_create_user(struct sep_key_create_user *req)
+{
+	uint32_t ver = fake_version();
+	uint32_t features = fake_features(ver);
+	int err = parse_errno("AURORA_SEP_SK_FAKE_CREATE_USER_ERRNO");
+	uint8_t hflags;
+
+	if (!err)
+		err = parse_errno("AURORA_SEP_SK_FAKE_CREATE_ERRNO");
+
+	log_event("create_user flags=0x%x uid=%u\n", req->flags, req->uid);
+
+	if (ver < 4) {
+		errno = ENOTTY;
+		return -1;
+	}
+	/* require_admin_or(req->uid) */
+	if (!fake_is_admin() && fake_euid() != req->uid) {
+		errno = EPERM;
+		return -1;
+	}
+	if (req->reserved[0] || req->reserved[1] || req->reserved[2] ||
+	    (req->flags & ~SEP_KEY_CREATE_USER_PRESENCE) != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	/* bag_user(uid): MIN_UID = 10; root (uid 0) has no per-user bag. */
+	if (req->uid < BAG_MIN_UID) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (!(features & SEP_KEY_FEATURE_PASSWORD)) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	if (err) {
+		errno = err;
+		return -1;
+	}
+
+	hflags = (req->flags == SEP_KEY_CREATE_USER_PRESENCE)
+		? HANDLE_USER_BAG
+		: (HANDLE_USER_BAG | HANDLE_USER_PLAIN);
+	return emit_handle(req->public_key, req->handle, &req->handle_len, 2, hflags, req->uid);
+}
+
+static int sign_with_blob(const uint8_t *blob, const uint8_t digest[SEP_KEY_DIGEST_LEN],
+			  uint8_t signature[SEP_KEY_SIG_MAX], uint32_t *sig_len_out)
+{
 	OSSL_PARAM_BLD *bld = NULL;
 	OSSL_PARAM *params = NULL;
 	EVP_PKEY_CTX *ctx = NULL;
@@ -304,31 +434,6 @@ static int fake_sign(struct sep_key_sign *req)
 	size_t sig_len = SEP_KEY_SIG_MAX;
 	int ret = -1;
 
-	if (req->handle_len < HANDLE_HDR_V1 || memcmp(req->handle, "SEPK", 4) != 0) {
-		errno = EINVAL;
-		return -1;
-	}
-	if (req->handle[4] == 1)
-		hdr_len = HANDLE_HDR_V1;
-	else if (req->handle[4] == 2)
-		hdr_len = HANDLE_HDR_V2;
-	else {
-		errno = EINVAL;
-		return -1;
-	}
-	if (req->handle_len != hdr_len + BLOB_LEN || get_le32(req->handle + 8) != BLOB_LEN) {
-		errno = EINVAL;
-		return -1;
-	}
-
-	log_event("sign ver=%u hflags=0x%02x\n", (unsigned)req->handle[4], (unsigned)req->handle[5]);
-
-	if (err) {
-		errno = err;
-		return -1;
-	}
-
-	blob = req->handle + hdr_len;
 	priv = BN_bin2bn(blob, 32, NULL);
 	bld = OSSL_PARAM_BLD_new();
 	if (!priv || !bld ||
@@ -349,11 +454,11 @@ static int fake_sign(struct sep_key_sign *req)
 	EVP_PKEY_CTX_free(ctx);
 	ctx = EVP_PKEY_CTX_new(pkey, NULL);
 	if (!ctx || EVP_PKEY_sign_init(ctx) <= 0 ||
-	    EVP_PKEY_sign(ctx, req->signature, &sig_len, req->digest, SEP_KEY_DIGEST_LEN) <= 0) {
+	    EVP_PKEY_sign(ctx, signature, &sig_len, digest, SEP_KEY_DIGEST_LEN) <= 0) {
 		errno = EIO;
 		goto out;
 	}
-	req->sig_len = (uint32_t)sig_len;
+	*sig_len_out = (uint32_t)sig_len;
 	ret = 0;
 out:
 	EVP_PKEY_CTX_free(ctx);
@@ -362,6 +467,129 @@ out:
 	OSSL_PARAM_BLD_free(bld);
 	BN_clear_free(priv);
 	return ret;
+}
+
+static int decode_fake_handle(const uint8_t *handle, uint32_t handle_len,
+			      size_t *hdr_len, uint8_t *hver, uint8_t *hflags, uint32_t *uid)
+{
+	if (handle_len < HANDLE_HDR_V1 || handle_len > SEP_KEY_HANDLE_MAX ||
+	    memcmp(handle, "SEPK", 4) != 0 || handle[6] != 0 || handle[7] != 0)
+		return -1;
+	if (handle[4] == 1) {
+		if (handle[5] != 0x00 && handle[5] != 0x01 && handle[5] != 0x03)
+			return -1;
+		*hdr_len = HANDLE_HDR_V1;
+		*uid = 0;
+	} else if (handle[4] == 2) {
+		if (handle[5] != HANDLE_USER_BAG &&
+		    handle[5] != (HANDLE_USER_BAG | HANDLE_USER_PLAIN))
+			return -1;
+		*hdr_len = HANDLE_HDR_V2;
+		if (handle_len < HANDLE_HDR_V2)
+			return -1;
+		*uid = get_le32(handle + 12);
+	} else {
+		return -1;
+	}
+	if (handle_len != *hdr_len + BLOB_LEN || get_le32(handle + 8) != BLOB_LEN)
+		return -1;
+	*hver = handle[4];
+	*hflags = handle[5];
+	return 0;
+}
+
+static int fake_sign(struct sep_key_sign *req)
+{
+	int err = parse_errno("AURORA_SEP_SK_FAKE_SIGN_ERRNO");
+	size_t hdr_len = 0;
+	uint8_t hver = 0, hflags = 0;
+	uint32_t uid = 0;
+
+	if (req->flags != 0 ||
+	    decode_fake_handle(req->handle, req->handle_len, &hdr_len, &hver, &hflags, &uid) != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (hver == 2) {
+		if (!fake_is_admin() && fake_euid() != uid) {
+			errno = EPERM;
+			return -1;
+		}
+		log_event("sign ver=%u hflags=0x%02x uid=%u\n", (unsigned)hver,
+			  (unsigned)hflags, uid);
+	} else {
+		log_event("sign ver=%u hflags=0x%02x\n", (unsigned)hver, (unsigned)hflags);
+	}
+
+	if (err) {
+		errno = err;
+		return -1;
+	}
+	return sign_with_blob(req->handle + hdr_len, req->digest, req->signature, &req->sig_len);
+}
+
+static int fake_sign_password(struct sep_key_sign_password *req)
+{
+	uint32_t ver = fake_version();
+	int err = parse_errno("AURORA_SEP_SK_FAKE_PW_ERRNO");
+	const char *expected = getenv("AURORA_SEP_SK_FAKE_PASSWORD");
+	size_t hdr_len = 0, exp_len;
+	uint8_t hver = 0, hflags = 0;
+	uint32_t uid = 0;
+	int match = 0;
+
+	if (ver < 4) {
+		OPENSSL_cleanse(req->password.bytes, sizeof(req->password.bytes));
+		errno = ENOTTY;
+		return -1;
+	}
+	if (req->sign.flags != 0 ||
+	    decode_fake_handle(req->sign.handle, req->sign.handle_len,
+			       &hdr_len, &hver, &hflags, &uid) != 0 ||
+	    hver != 2 || hflags != HANDLE_USER_BAG ||
+	    req->password.reserved != 0 || req->password.len == 0 ||
+	    req->password.len > SEP_KEY_PASSWORD_MAX || uid < BAG_MIN_UID) {
+		OPENSSL_cleanse(req->password.bytes, sizeof(req->password.bytes));
+		errno = EINVAL;
+		return -1;
+	}
+	if (!fake_is_admin() && fake_euid() != uid) {
+		OPENSSL_cleanse(req->password.bytes, sizeof(req->password.bytes));
+		errno = EPERM;
+		return -1;
+	}
+
+	/* Never log password bytes. */
+	log_event("sign_password ver=2 hflags=0x04 uid=%u pwlen=%u\n", uid, req->password.len);
+
+	if (err) {
+		OPENSSL_cleanse(req->password.bytes, sizeof(req->password.bytes));
+		errno = err;
+		return -1;
+	}
+	if (expected) {
+		exp_len = strlen(expected);
+		if (exp_len == req->password.len &&
+		    CRYPTO_memcmp(req->password.bytes, expected, exp_len) == 0)
+			match = 1;
+	}
+	OPENSSL_cleanse(req->password.bytes, sizeof(req->password.bytes));
+	if (!match) {
+		errno = EACCES;
+		return -1;
+	}
+	return sign_with_blob(req->sign.handle + hdr_len, req->sign.digest,
+			      req->sign.signature, &req->sign.sig_len);
+}
+
+EXPORT uid_t geteuid(void)
+{
+	const char *v = getenv("AURORA_SEP_SK_FAKE_EUID");
+
+	resolve_syms();
+	if (v && *v)
+		return (uid_t)strtoul(v, NULL, 0);
+	return real_geteuid_fn();
 }
 
 EXPORT int open(const char *pathname, int flags, ...)
@@ -434,8 +662,12 @@ EXPORT int ioctl(int fd, unsigned long request, ...)
 		return fake_get_info((struct sep_key_info *)arg);
 	case SEP_KEY_CREATE:
 		return fake_create((struct sep_key_create *)arg);
+	case SEP_KEY_CREATE_USER:
+		return fake_create_user((struct sep_key_create_user *)arg);
 	case SEP_KEY_SIGN:
 		return fake_sign((struct sep_key_sign *)arg);
+	case SEP_KEY_SIGN_PASSWORD:
+		return fake_sign_password((struct sep_key_sign_password *)arg);
 	default:
 		errno = ENOTTY;
 		return -1;
