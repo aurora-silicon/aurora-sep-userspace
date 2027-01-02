@@ -2,14 +2,18 @@
 
 `libaurora-sep-sk.so` is an OpenSSH security-key provider. It makes `ecdsa-sk` keys whose private key is created
 inside the Mac's Secure Enclave and never leaves it. Every signature is computed by the enclave. It needs an
-Aurora kernel with `/dev/sep-key` (interface version 1; version 2 adds enclave-enforced Touch ID policies).
+Aurora kernel with `/dev/sep-key` (version 2+ for new presence-required keys; version 1 supports only
+`-O no-touch-required` enrolment and signing with existing keys).
 
 ## Try it
 
     sudo usermod -aG sep-key $USER          # once; log in again
-    ssh-keygen -t ecdsa-sk -w /usr/lib64/libaurora-sep-sk.so -f ~/.ssh/id_ecdsa_sep
+    AURORA_SEP_SK_POLICY=current-set ssh-keygen -t ecdsa-sk -w /usr/lib64/libaurora-sep-sk.so -f ~/.ssh/id_ecdsa_sep
     export SSH_SK_PROVIDER=/usr/lib64/libaurora-sep-sk.so   # or SecurityKeyProvider in ~/.ssh/config
     ssh -i ~/.ssh/id_ecdsa_sep host                          # Touch ID per login
+
+`current-set` ties the key to the fingers enrolled now: changing them kills the key. The policies, and why one has to
+be named on today's kernels, are [below](#touch-id-and-access-policies).
 
 Sign git commits:
 
@@ -45,14 +49,15 @@ Pick the policy at enrolment with `AURORA_SEP_SK_POLICY`:
 | policy | macOS name | who can sign | after you enrol or remove a finger | Linux status |
 |---|---|---|---|---|
 | `presence` (default) | `.userPresence` | Touch ID **or** your password | still works | waits for an enclave-checked password (below) |
-| `any` | `.biometryAny` | any enrolled finger | still works, new fingers too | yes (kernel flag 0x2) |
 | `current-set` | `.biometryCurrentSet` | only the fingers enrolled when the key was made | **the key is dead for good** | yes (kernel flag 0x1) |
+| `any` | `.biometryAny` | any enrolled finger | still works, new fingers too | yes (kernel flag 0x2) |
 | `passcode` | `.devicePasscode` | your password only | still works | waits for an enclave-checked password |
 
-    AURORA_SEP_SK_POLICY=current-set ssh-keygen -t ecdsa-sk -w /usr/lib64/libaurora-sep-sk.so -f ~/.ssh/id_ecdsa_sep
+    AURORA_SEP_SK_POLICY=any ssh-keygen -t ecdsa-sk -w /usr/lib64/libaurora-sep-sk.so -f ~/.ssh/id_ecdsa_sep
 
-The default is `presence`, as on macOS. Until the kernel offers it, the default makes an `any` key and says so. An
-explicit policy the kernel does not offer fails the enrolment; there is no software fallback.
+The default is `presence`, as on macOS. A kernel that does not offer it fails the enrolment: nothing stands in for
+the password. Name `current-set` or `any` to make a key that only Touch ID can use. An unknown policy, or one the
+kernel does not offer, also fails the enrolment; there is no software fallback.
 
 **Why no password yet.** On macOS the enclave checks the password itself against your keychain's key bag, so root
 cannot fake it. On Linux the only "passcode" the enclave knows today is the secret of the Linux identity key bag,
@@ -63,13 +68,20 @@ be too, so neither is offered under the macOS name. It comes with per-user passw
 Touch ID is unlocked again. On macOS the password is the way back in; with `any`/`current-set` keys on Linux, keep a
 second way in.
 
-**Keep a backup key.** No Secure Enclave key can be exported, copied or recovered: a lost Mac, a reinstalled Linux or
-(for `current-set`) a changed finger means a lost key. Do what you would do with a hardware security key: make a
-second key (another Mac, a FIDO key, or an ordinary key kept offline) and add it to `authorized_keys` next to this one.
+**Keep a backup key (recovery).** No Secure Enclave key can be exported, copied or recovered: a lost Mac, a
+reinstalled Linux, or (for `current-set` keys) enrolling or removing any Touch ID finger invalidates the
+key permanently. Before relying on a Secure Enclave key, make a second key (another Mac, a hardware FIDO key, or
+an ordinary SSH key kept offline) and add it to `authorized_keys` (and git allowed signers) alongside this one.
+If you change your enrolled fingers, log in with the backup key, enrol a fresh Secure Enclave key, and replace the
+old public key.
 
-On a version 1 kernel the provider falls back to running `fprintd-verify` before each signature. **That check runs on
-the host, not in the enclave**: root, or anything that can open `/dev/sep-key` with your key file, can sign without a
-touch. What it still guarantees:
+**Version 1 kernels.** On a `/dev/sep-key` version 1 kernel (no enclave-enforced policies offered), the provider
+**refuses** to enrol new keys that ask for user presence or verification: version 1 checks presence on the host
+only and cannot enforce Touch ID in the Secure Enclave. Upgrade to a version 2+ kernel, or pass
+`-O no-touch-required` for a key that does not claim enclave-checked presence. Existing keys already enrolled on a
+version 1 kernel continue to sign via `fprintd-verify` on the host so existing setups keep working; **that host
+check** can be bypassed by root or anything that can open `/dev/sep-key` with your key file. What an existing v1
+key still guarantees:
 
 | | this provider (sep-key v1) | the earlier sealed key (`aurora-sep-ssh`) |
 |---|---|---|
@@ -89,8 +101,10 @@ capability on this Mac: keep the key file private, as with any SSH key.
 
 ## Tests
 
-`make -C sk check` runs the OpenSSH flow against a test build in which software P-256 keys stand in for the enclave:
-enrol, `ssh-keygen -Y sign/verify`, tampered message, distinct keys, presence denied and stubbed, rejected handle,
-Ed25519 and resident keys refused, `git commit -S` + `verify-commit`, an ssh login through a private `sshd -i`, and
-the policy choice.
+`make -C sk check` checks the exported OpenSSH ABI symbols, runs a hermetic fake `/dev/sep-key` suite against the
+production `libaurora-sep-sk.so` (`test/test-fake-device` with `LD_PRELOAD=test/fake-sep-key.so`), and runs the
+OpenSSH end-to-end flow (`tests/test-sk.sh`) against a test build in which software P-256 keys stand in for the
+enclave: enrol, `ssh-keygen -Y sign/verify`, tampered message, distinct keys, presence denied and stubbed, rejected
+handle, Ed25519 and resident keys refused, `git commit -S` + `verify-commit`, an ssh login through a private
+`sshd -i`, and policy selection. None of the test targets under `sk/test/` are installed.
 `sk/tests/test-sk.sh <real provider> hw` runs the same against the enclave (no finger: only no-touch-required keys sign).
