@@ -116,25 +116,34 @@ int fde_auth_owner(struct crypt_device *cd, const struct fde_user *auth, const c
  * Adds a user token for u, opened with pw, as a new keyslot; existing is a
  * key LUKS2 accepts. The user's key bag is reused when the enclave or another
  * registered volume has it (pw must then be the user's current password),
- * otherwise made. Returns the keyslot.
+ * otherwise made. Returns the keyslot on full success, or < 0 on error.
+ * If keyslot_out is non-NULL, it receives the written keyslot (>= 0) whenever
+ * the local volume's slot and token were written (even if propagation to
+ * other volumes failed), or -1 if the local volume was not modified.
  */
 int fde_add_user(struct crypt_device *cd, const struct fde_conf *c, const char *existing,
 		 size_t elen, const struct fde_user *u, const char *pw, size_t pw_len, int owner,
-		 const char *label);
+		 const char *label, int *keyslot_out);
 
 /* Removes a user token and its keyslot (no secret needed; the caller checks
  * authority). Refuses (-EBUSY) to remove the last owner. */
 int fde_remove_user(struct crypt_device *cd, const struct fde_user *u);
 
 /*
- * Changes u's password everywhere: the enclave checks old and re-wraps the
- * bag; the new wrapped bag goes into device (may be NULL) and every
- * registered volume with a token for u. *updated counts the volumes written.
+ * Changes u's password everywhere: acquires the global bag lock and every
+ * target volume lock (canonical UUID order, one shared deadline) BEFORE
+ * re-wrapping the bag in the enclave, then writes the new wrapped bag into
+ * device (may be NULL) and every registered volume with a token for u.
+ * *updated counts the volumes written; if partial is non-NULL, *partial is
+ * set to 1 when the enclave bag was already changed but one or more volume
+ * writes (or export) failed, and 0 when nothing changed.
  * -EACCES: old password wrong. -ENOENT: u has no token anywhere.
+ * -ETIMEDOUT: lock wait timed out before any change.
+ * -EMFILE: more target volumes than FDE_HELD_LOCKS_MAX (no change made).
  */
 int fde_change_password(const struct fde_conf *c, const char *device, const struct fde_user *u,
 			const char *old_pw, size_t old_len, const char *new_pw, size_t new_len,
-			int *updated);
+			int *updated, int *partial);
 
 /*
  * Owner reset: a new bag and keyslot for u with new_pw, added with the

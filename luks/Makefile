@@ -31,8 +31,8 @@ PAMMOD := pam_aurora_sep_fde.so
 TOOL := aurora-sep-cryptenroll
 FDE := aurora-sep-fde
 
-FDE_SRC := aurora-sep-fde.c fde-owner.c sep-fde.c sep-seal.c sep-boot.c
-FDE_HDR := fde-owner.h sep-fde.h sep-seal.h sep-boot.h
+FDE_SRC := aurora-sep-fde.c fde-owner.c fde-lock.c sep-fde.c sep-seal.c sep-boot.c
+FDE_HDR := fde-owner.h fde-lock.h sep-fde.h sep-seal.h sep-boot.h
 PLUGIN_SRC := luks2-token-aurora-sep.c sep-seal.c sep-fde.c sep-boot.c
 
 # The PAM module needs the PAM headers (pam-devel / pam); initrd-only builds can go without.
@@ -41,7 +41,7 @@ ALL_PAM := $(if $(HAVE_PAM),$(PAMMOD))
 
 all: $(PLUGIN) $(TOOL) $(FDE) $(ALL_PAM)
 
-$(PAMMOD): pam_aurora_sep_fde.c
+$(PAMMOD): pam_aurora_sep_fde.c fde-lock.h
 	$(CC) $(CFLAGS) -shared -Wl,-z,relro,-z,now -o $@ pam_aurora_sep_fde.c $(LDFLAGS) -lpam
 
 $(PLUGIN): $(PLUGIN_SRC) sep-seal.h sep-fde.h sep-boot.h token.sym
@@ -52,9 +52,9 @@ $(FDE): $(FDE_SRC) $(FDE_HDR)
 	$(CC) $(CFLAGS) $(DEPS_CFLAGS) -fPIE -pie -Wl,-z,relro,-z,now -o $@ \
 		$(FDE_SRC) $(LDFLAGS) $(DEPS_LIBS)
 
-$(TOOL): aurora-sep-cryptenroll.c sep-seal.c sep-seal.h
+$(TOOL): aurora-sep-cryptenroll.c fde-lock.c fde-lock.h sep-seal.c sep-seal.h
 	$(CC) $(CFLAGS) $(DEPS_CFLAGS) -fPIE -pie -Wl,-z,relro,-z,now -o $@ \
-		aurora-sep-cryptenroll.c sep-seal.c $(LDFLAGS) $(DEPS_LIBS)
+		aurora-sep-cryptenroll.c fde-lock.c sep-seal.c $(LDFLAGS) $(DEPS_LIBS)
 
 # Test builds swap the SEP trusted key for a kernel "user" key, so the AF_ALG,
 # token and LUKS2 paths run on any Linux >= 6.2. Kernels with af_alg_restrict
@@ -74,18 +74,24 @@ test/pam-drive: tests/pam-drive.c
 	mkdir -p test
 	$(CC) $(CFLAGS) -o $@ tests/pam-drive.c -lpam
 
-test/$(TOOL): aurora-sep-cryptenroll.c sep-seal.c sep-seal.h
+test/$(TOOL): aurora-sep-cryptenroll.c fde-lock.c fde-lock.h sep-seal.c sep-seal.h
 	mkdir -p test
 	$(CC) $(CFLAGS) -DSEP_SEAL_TEST_USER_KEYS $(DEPS_CFLAGS) -o $@ \
-		aurora-sep-cryptenroll.c sep-seal.c $(DEPS_LIBS)
+		aurora-sep-cryptenroll.c fde-lock.c sep-seal.c $(DEPS_LIBS)
+
+test/test-lock: tests/test-lock.c fde-lock.c fde-lock.h
+	mkdir -p test
+	$(CC) $(CFLAGS) $(DEPS_CFLAGS) -I. -o $@ \
+		tests/test-lock.c fde-lock.c $(DEPS_LIBS)
 
 test/test-seal: tests/test-seal.c sep-seal.c sep-seal.h
 	mkdir -p test
 	$(CC) $(CFLAGS) -DSEP_SEAL_TEST_USER_KEYS $(DEPS_CFLAGS) -I. -o $@ \
 		tests/test-seal.c sep-seal.c $(DEPS_LIBS)
 
-check: test/test-seal test/$(PLUGIN) test/$(TOOL) test/$(FDE) test/pam-drive $(PLUGIN) $(TOOL) $(FDE) $(PAMMOD)
+check: test/test-seal test/test-lock test/$(PLUGIN) test/$(TOOL) test/$(FDE) test/pam-drive $(PLUGIN) $(TOOL) $(FDE) $(PAMMOD)
 	./test/test-seal
+	./test/test-lock
 	sh tests/test-luks.sh test
 	sh tests/test-fde.sh test
 	sh tests/test-owners.sh test

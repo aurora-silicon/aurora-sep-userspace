@@ -23,6 +23,7 @@
 #include <json-c/json.h>
 #include <libcryptsetup.h>
 
+#include "fde-lock.h"
 #include "sep-seal.h"
 
 #define MAX_PASS 8192
@@ -400,9 +401,10 @@ int main(int argc, char **argv)
 		{}
 	};
 	struct crypt_device *cd = NULL;
+	struct fde_vol_lock vlock = { .slot = -1 };
 	enum mode mode = M_ENROLL;
 	const char *dev;
-	int c, r, fails = 0, tested = 0;
+	int c, r, fails = 0, tested = 0, mutates;
 
 	while ((c = getopt_long(argc, argv, "qh", opts, NULL)) != -1) {
 		switch (c) {
@@ -427,17 +429,61 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	dev = argv[optind];
+	mutates = (mode == M_ENROLL || mode == M_REMOVE);
 
-	r = crypt_init(&cd, dev);
-	if (r < 0) {
-		fprintf(stderr, "Cannot open %s: %s\n", dev, strerror(-r));
-		return 1;
-	}
-	r = crypt_load(cd, CRYPT_LUKS2, NULL);
-	if (r < 0) {
-		fprintf(stderr, "%s is not a LUKS2 volume.\n", dev);
-		crypt_free(cd);
-		return 1;
+	if (mutates) {
+		char locked_uuid[37], sdir_buf[4096];
+		const char *sdir, *cur_uuid;
+
+		r = fde_probe_luks_uuid(dev, locked_uuid);
+		if (r < 0) {
+			fprintf(stderr, "%s is not a LUKS2 volume (%s).\n", dev, strerror(-r));
+			return 1;
+		}
+		sdir = fde_resolve_state_dir(sdir_buf, sizeof(sdir_buf));
+		r = fde_vol_lock_acquire(sdir, locked_uuid, &vlock);
+		if (r < 0) {
+			fprintf(stderr,
+				"aurora-sep-cryptenroll: failed to acquire exclusive volume lock for %s (%s%s)\n",
+				dev, strerror(-r),
+				r == -ETIMEDOUT ? "; timed out waiting for another aurora-sep process" : "");
+			return 1;
+		}
+		/* Load the LUKS2 header fresh AFTER acquiring the shared per-volume lock. */
+		r = crypt_init(&cd, dev);
+		if (r < 0) {
+			fprintf(stderr, "Cannot open %s: %s\n", dev, strerror(-r));
+			fde_vol_lock_release(&vlock);
+			return 1;
+		}
+		r = crypt_load(cd, CRYPT_LUKS2, NULL);
+		if (r < 0) {
+			fprintf(stderr, "%s is not a LUKS2 volume.\n", dev);
+			crypt_free(cd);
+			fde_vol_lock_release(&vlock);
+			return 1;
+		}
+		cur_uuid = crypt_get_uuid(cd);
+		if (!cur_uuid || strcasecmp(cur_uuid, locked_uuid) != 0) {
+			fprintf(stderr,
+				"aurora-sep-cryptenroll: REFUSED: volume UUID changed while waiting for lock on %s\n",
+				dev);
+			crypt_free(cd);
+			fde_vol_lock_release(&vlock);
+			return 1;
+		}
+	} else {
+		r = crypt_init(&cd, dev);
+		if (r < 0) {
+			fprintf(stderr, "Cannot open %s: %s\n", dev, strerror(-r));
+			return 1;
+		}
+		r = crypt_load(cd, CRYPT_LUKS2, NULL);
+		if (r < 0) {
+			fprintf(stderr, "%s is not a LUKS2 volume.\n", dev);
+			crypt_free(cd);
+			return 1;
+		}
 	}
 
 	switch (mode) {
@@ -464,5 +510,6 @@ int main(int argc, char **argv)
 		break;
 	}
 	crypt_free(cd);
+	fde_vol_lock_release(&vlock);
 	return r < 0 ? 1 : 0;
 }
