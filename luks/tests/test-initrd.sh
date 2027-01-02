@@ -248,5 +248,186 @@ if sh "$T/check" 2>&1 | grep -q 'matches'; then pass "check: current copy"; else
 printf 'abd' >"$T/kb"
 if sh "$T/check" 2>&1 | grep -q '^<4>aurora-sep: the initramfs carries an old copy'; then pass "check: stale copy warns"; else fail "check: stale copy"; fi
 
+# ---- shipped unit UnsetEnvironment= coverage ----
+check_shipped_units_unset_env() {
+	python3 - "$1" "$2" <<'PY'
+import os, re, shlex, sys
+
+luks_dir = sys.argv[1]
+initrd_dir = sys.argv[2]
+
+unit_suffixes = (".service", ".service.in", ".conf")
+
+# Discover every shipped unit/drop-in and every shipped runtime script under initrd/.
+shipped_units = []
+shipped_scripts = []
+for fn in sorted(os.listdir(initrd_dir)):
+    p = os.path.join(initrd_dir, fn)
+    if not os.path.isfile(p):
+        continue
+    if fn.endswith(unit_suffixes):
+        shipped_units.append(fn)
+    else:
+        shipped_scripts.append(fn)
+
+if not shipped_units or not shipped_scripts:
+    print(f"scanner discovery failure: units={shipped_units} scripts={shipped_scripts}", file=sys.stderr)
+    sys.exit(1)
+
+# Sanity: ensure the shipped units and runtime scripts were discovered automatically.
+for must_unit in (
+    "aurora-sep-initrd-check.service.in",
+    "aurora-sep-initrd.service",
+    "aurora-sep-cryptsetup.conf",
+):
+    if must_unit not in shipped_units:
+        print(f"scanner sanity failure: shipped unit {must_unit} not discovered in {shipped_units}", file=sys.stderr)
+        sys.exit(1)
+for must_script in (
+    "aurora-sep-initrd-load",
+    "aurora-sep-initrd-check",
+):
+    if must_script not in shipped_scripts:
+        print(f"scanner sanity failure: shipped script {must_script} not discovered in {shipped_scripts}", file=sys.stderr)
+        sys.exit(1)
+
+# 1. Shipped initrd scripts must never contain mock or test switches.
+for fn in shipped_scripts:
+    p = os.path.join(initrd_dir, fn)
+    txt = open(p, "r", encoding="utf-8").read()
+    m = re.findall(r"\bAURORA_SEP_[A-Z0-9_]*MOCK[A-Z0-9_]*\b", txt)
+    if m:
+        print(f"{fn} contains mock env switch(es): {sorted(set(m))}", file=sys.stderr)
+        sys.exit(1)
+
+# 2. Dynamically discover all production secure_getenv("AURORA_SEP_*") calls in luks/*.c.
+c_vars = set()
+for fn in sorted(os.listdir(luks_dir)):
+    if not fn.endswith(".c"):
+        continue
+    txt = open(os.path.join(luks_dir, fn), "r", encoding="utf-8").read()
+    for var in re.findall(r'secure_getenv\s*\(\s*"(AURORA_SEP_[A-Z0-9_]+)"\s*\)', txt):
+        c_vars.add(var)
+
+# 3. Dynamically discover all AURORA_SEP_* variables referenced in shipped runtime scripts.
+sh_vars = set()
+for fn in shipped_scripts:
+    p = os.path.join(initrd_dir, fn)
+    txt = open(p, "r", encoding="utf-8").read()
+    for line in txt.splitlines():
+        s = line.lstrip()
+        if s.startswith("#"):
+            continue
+        for var in re.findall(r"\bAURORA_SEP_[A-Z0-9_]+\b", line):
+            sh_vars.add(var)
+
+required = c_vars | sh_vars
+if not required:
+    print("scanner discovered zero AURORA_SEP_* variables", file=sys.stderr)
+    sys.exit(1)
+
+# Sanity: core variables from both C tools/plugin and initrd-load must be discovered.
+for must_have in (
+    "AURORA_SEP_FDE_CONF",
+    "AURORA_SEP_FDE_STATE_DIR",
+    "AURORA_SEP_FDE_LOCK_TIMEOUT_MS",
+    "AURORA_SEP_TOKEN_DIR",
+    "AURORA_SEP_INITRD_CONF",
+    "AURORA_SEP_KEYSTORE_ONLY",
+    "AURORA_SEP_WAIT",
+):
+    if must_have not in required:
+        print(f"scanner sanity failure: {must_have} not discovered in {sorted(required)}", file=sys.stderr)
+        sys.exit(1)
+
+# 4. Verify every shipped unit lists every discovered variable in [Service] UnsetEnvironment=,
+#    except variables that unit intentionally assigns via [Service] Environment=VAR=...
+#    (and verify no intentionally set variable is simultaneously listed in UnsetEnvironment=,
+#    which systemd applies last and would wipe out).
+missing_any = False
+for u in shipped_units:
+    up = os.path.join(initrd_dir, u)
+    in_service = False
+    saw_service = False
+    unset_vars = set()
+    set_vars = set()
+    for line in open(up, "r", encoding="utf-8"):
+        st = line.strip()
+        if not st or st.startswith("#") or st.startswith(";"):
+            continue
+        if st.startswith("[") and st.endswith("]"):
+            in_service = (st == "[Service]")
+            if in_service:
+                saw_service = True
+            continue
+        if not in_service:
+            continue
+        if st.startswith("UnsetEnvironment="):
+            unset_vars.update(st[len("UnsetEnvironment="):].split())
+        elif st.startswith("Environment="):
+            val = st[len("Environment="):].strip()
+            for tok in shlex.split(val):
+                if "=" in tok:
+                    k, _ = tok.split("=", 1)
+                    if k.startswith("AURORA_SEP_"):
+                        set_vars.add(k)
+    if not saw_service:
+        print(f"{u} has no [Service] section", file=sys.stderr)
+        missing_any = True
+        continue
+    need = required - set_vars
+    missing = sorted(need - unset_vars)
+    if missing:
+        print(f"{u} missing UnsetEnvironment= entries: {missing}", file=sys.stderr)
+        missing_any = True
+    clobbered = sorted(set_vars & unset_vars)
+    if clobbered:
+        print(f"{u} unsets Environment= variable(s) it intentionally sets: {clobbered}", file=sys.stderr)
+        missing_any = True
+
+if missing_any:
+    sys.exit(1)
+PY
+}
+
+if check_shipped_units_unset_env "$here" "$here/initrd" >"$T/unset-chk.out" 2>&1; then
+	pass "shipped units: zero mock switches in initrd/ and every shipped unit unsets all AURORA_SEP_* overrides except intentional Environment= values"
+else
+	cat "$T/unset-chk.out" >&2
+	fail "shipped units: missing UnsetEnvironment= coverage, clobbered Environment=, or mock switch left in initrd/"
+fi
+
+# Mutant proof for static checker:
+# 1. Adding a new AURORA_SEP_* variable to aurora-sep-initrd-check must fail the check.
+# 2. Dropping an entry from aurora-sep-initrd-check.service.in UnsetEnvironment= must fail the check.
+# 3. Adding a new shipped .service unit without UnsetEnvironment= must fail the check.
+# 4. Adding intentionally set AURORA_SEP_WAIT to aurora-sep-cryptsetup.conf UnsetEnvironment= must fail the check.
+rm -rf "$T/mut-initrd"
+cp -a "$here/initrd" "$T/mut-initrd"
+printf '\nEXTRA="${AURORA_SEP_NEW_UNDOCUMENTED_VAR:-}"\n' >>"$T/mut-initrd/aurora-sep-initrd-check"
+mut1_ok=0
+if ! check_shipped_units_unset_env "$here" "$T/mut-initrd" >/dev/null 2>&1; then mut1_ok=1; fi
+rm -rf "$T/mut-initrd"
+cp -a "$here/initrd" "$T/mut-initrd"
+sed -i 's/AURORA_SEP_FDE_CONF//g' "$T/mut-initrd/aurora-sep-initrd-check.service.in"
+mut2_ok=0
+if ! check_shipped_units_unset_env "$here" "$T/mut-initrd" >/dev/null 2>&1; then mut2_ok=1; fi
+rm -rf "$T/mut-initrd"
+cp -a "$here/initrd" "$T/mut-initrd"
+printf '[Unit]\nDescription=Mutant\n[Service]\nType=oneshot\nExecStart=/bin/true\n' >"$T/mut-initrd/aurora-sep-mutant.service"
+mut3_ok=0
+if ! check_shipped_units_unset_env "$here" "$T/mut-initrd" >/dev/null 2>&1; then mut3_ok=1; fi
+rm -rf "$T/mut-initrd"
+cp -a "$here/initrd" "$T/mut-initrd"
+printf 'UnsetEnvironment=AURORA_SEP_WAIT\n' >>"$T/mut-initrd/aurora-sep-cryptsetup.conf"
+mut4_ok=0
+if ! check_shipped_units_unset_env "$here" "$T/mut-initrd" >/dev/null 2>&1; then mut4_ok=1; fi
+rm -rf "$T/mut-initrd"
+if [ "$mut1_ok" -eq 1 ] && [ "$mut2_ok" -eq 1 ] && [ "$mut3_ok" -eq 1 ] && [ "$mut4_ok" -eq 1 ]; then
+	pass "shipped units mutant: checker catches new script env var, dropped UnsetEnvironment= entry, uncovered new unit, and clobbered Environment="
+else
+	fail "shipped units mutant: static UnsetEnvironment= checker failed to catch mutation ($mut1_ok/$mut2_ok/$mut3_ok/$mut4_ok)"
+fi
+
 echo "test-initrd: $fails failure(s)"
 [ "$fails" = 0 ]
