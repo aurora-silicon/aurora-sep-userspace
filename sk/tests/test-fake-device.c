@@ -694,6 +694,59 @@ int main(int argc, char **argv)
 		free_sign_resp(sresp);
 	}
 
+	/* --- 8. Returned handle policy verification --- */
+	{
+		static const struct {
+			const char *ver;
+			const char *offer;
+			const char *policy;
+			const char *ovr;
+			int expect_ok;
+		} hcases[] = {
+			{ "2", "3", "current-set", "plain", 0 },
+			{ "2", "3", "current-set", "any", 0 },
+			{ "2", "3", "current-set", "user-bag", 0 },
+			{ "2", "3", "current-set", "user-plain", 0 },
+			{ "2", "3", "current-set", "bad-magic", 0 },
+			{ "2", "3", "current-set", "truncated", 0 },
+			{ "2", "3", "any", "plain", 0 },
+			{ "2", "3", "any", "user-bag", 0 },
+			{ "2", "3", "any", "user-plain", 0 },
+			{ "2", "3", "any", "current-set", 1 },
+			{ "4", "15", "presence", "plain", 0 },
+			{ "4", "15", "presence", "user-plain", 0 },
+			{ "4", "15", "passcode", "plain", 0 },
+			{ "4", "15", "passcode", "any", 0 },
+			{ "4", "15", "passcode", "user-plain", 0 },
+		};
+		size_t i;
+
+		for (i = 0; i < sizeof(hcases) / sizeof(hcases[0]); i++) {
+			reset_env();
+			setenv("AURORA_SEP_SK_FAKE_VERSION", hcases[i].ver, 1);
+			setenv("AURORA_SEP_SK_FAKE_OFFER", hcases[i].offer, 1);
+			setenv("AURORA_SEP_SK_POLICY", hcases[i].policy, 1);
+			setenv("AURORA_SEP_SK_FAKE_HANDLE_OVERRIDE", hcases[i].ovr, 1);
+			call_enroll(SSH_SK_ECDSA, SSH_SK_USER_PRESENCE_REQD, &resp, &out);
+			if (hcases[i].expect_ok) {
+				if (out.rc == 0 && resp != NULL)
+					ok("stronger handle (%s) accepted for policy=%s",
+					   hcases[i].ovr, hcases[i].policy);
+				else
+					bad("stronger handle (%s) rejected for policy=%s (rc=%d err='%s')",
+					    hcases[i].ovr, hcases[i].policy, out.rc, out.err);
+			} else {
+				if (out.rc == SSH_SK_ERR_UNSUPPORTED && resp == NULL)
+					ok("weaker handle (%s) refused for policy=%s (resp=NULL)",
+					   hcases[i].ovr, hcases[i].policy);
+				else
+					bad("weaker handle (%s) accepted for policy=%s (rc=%d resp=%p)",
+					    hcases[i].ovr, hcases[i].policy, out.rc, (void *)resp);
+			}
+			free_enroll_resp(resp);
+		}
+	}
+
 	free_enroll_resp(k_v1_ntr);
 	free_enroll_resp(k_v2_cs);
 	free_enroll_resp(k_v2_any);

@@ -50,6 +50,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 
 #include "sk-api.h"
@@ -86,6 +87,30 @@ static int sha256(const void *a, size_t alen, uint8_t out[32])
 	unsigned int n = 32;
 
 	return EVP_Digest(a, alen, out, &n, EVP_sha256(), NULL) == 1 && n == 32 ? 0 : -1;
+}
+
+/* Handle header layout from drivers/soc/apple/key.rs. */
+#define SEP_HANDLE_HDR_V1	12
+#define SEP_HANDLE_HDR_V2	16
+#define SEP_HANDLE_BIOMETRY	0x01
+#define SEP_HANDLE_BIOMETRY_ANY	0x02
+#define SEP_HANDLE_USER_BAG	0x04
+
+/*
+ * Whether the handle carries an access-control policy the Secure Enclave
+ * enforces itself, so no host presence check is needed:
+ *   v1 header ("SEPK", 1, flags, ...): bit 0 (biometric ACL)
+ *   v2 header ("SEPK", 2, flags, ...): bit 2 only (gated user-bag ACL)
+ */
+static int enclave_enforced(const uint8_t *handle, size_t len)
+{
+	if (len <= SEP_HANDLE_HDR_V1 || memcmp(handle, "SEPK", 4) != 0)
+		return 0;
+	if (handle[4] == 1)
+		return (handle[5] & SEP_HANDLE_BIOMETRY) != 0;
+	if (handle[4] == 2)
+		return len > SEP_HANDLE_HDR_V2 && handle[5] == SEP_HANDLE_USER_BAG;
+	return 0;
 }
 
 /* ---------- backend: the enclave, or software keys in test builds ---------- */
@@ -146,6 +171,36 @@ static int backend_create_flags(uint32_t *offered)
 	return ret;
 }
 
+/*
+ * Verify that the returned "SEPK" handle actually carries an enclave
+ * access-control policy at least as strict as requested. Ref-key handles from
+ * /dev/sep-key are stateless wrapped blobs (there is no delete ioctl and no
+ * slot allocated in the enclave store), so discarding a rejected handle leaves
+ * no orphan key behind in the enclave.
+ */
+static int handle_matches_policy(uint32_t requested, const uint8_t *handle, size_t len)
+{
+	if (requested == 0)
+		return len > 0;
+	if (len <= SEP_HANDLE_HDR_V1 || memcmp(handle, "SEPK", 4) != 0)
+		return 0;
+	switch (requested) {
+	case SEP_KEY_CREATE_BIOMETRY_CURRENT_SET:
+		return handle[4] == 1 && handle[5] == SEP_HANDLE_BIOMETRY;
+	case SEP_KEY_CREATE_BIOMETRY_ANY:
+		return handle[4] == 1 &&
+		       (handle[5] == SEP_HANDLE_BIOMETRY ||
+			handle[5] == (SEP_HANDLE_BIOMETRY | SEP_HANDLE_BIOMETRY_ANY));
+	case SEP_KEY_CREATE_USER_PRESENCE:
+		return enclave_enforced(handle, len);
+	case SEP_KEY_CREATE_DEVICE_PASSCODE:
+		return handle[4] == 2 && len > SEP_HANDLE_HDR_V2 &&
+		       handle[5] == SEP_HANDLE_USER_BAG;
+	default:
+		return 0;
+	}
+}
+
 static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t *handle_len,
 			  uint32_t flags)
 {
@@ -171,6 +226,12 @@ static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t
 		ret = SSH_SK_ERR_GENERAL;
 		goto out;
 	}
+	if (!handle_matches_policy(flags, req->handle, req->handle_len)) {
+		say("refusing key handle: kernel did not enforce the requested enclave policy (0x%x)",
+		    flags);
+		ret = SSH_SK_ERR_UNSUPPORTED;
+		goto out;
+	}
 	*handle = malloc(req->handle_len);
 	if (!*handle) {
 		ret = SSH_SK_ERR_GENERAL;
@@ -181,6 +242,7 @@ static int backend_create(uint8_t pub[SEP_KEY_PUB_LEN], uint8_t **handle, size_t
 	memcpy(pub, req->public_key, SEP_KEY_PUB_LEN);
 	ret = 0;
 out:
+	OPENSSL_cleanse(req, sizeof(*req));
 	free(req);
 	close(fd);
 	return ret;
@@ -326,29 +388,6 @@ out:
 #endif
 
 /* ---------- user presence ---------- */
-
-/* Handle header layout from drivers/soc/apple/key.rs. */
-#define SEP_HANDLE_HDR_V1	12
-#define SEP_HANDLE_HDR_V2	16
-#define SEP_HANDLE_BIOMETRY	0x01
-#define SEP_HANDLE_USER_BAG	0x04
-
-/*
- * Whether the handle carries an access-control policy the Secure Enclave
- * enforces itself, so no host presence check is needed:
- *   v1 header ("SEPK", 1, flags, ...): bit 0 (biometric ACL)
- *   v2 header ("SEPK", 2, flags, ...): bit 2 only (gated user-bag ACL)
- */
-static int enclave_enforced(const uint8_t *handle, size_t len)
-{
-	if (len <= SEP_HANDLE_HDR_V1 || memcmp(handle, "SEPK", 4) != 0)
-		return 0;
-	if (handle[4] == 1)
-		return (handle[5] & SEP_HANDLE_BIOMETRY) != 0;
-	if (handle[4] == 2)
-		return len > SEP_HANDLE_HDR_V2 && handle[5] == SEP_HANDLE_USER_BAG;
-	return 0;
-}
 
 /*
  * 0 when presence was shown, -1 when it was refused or could not be asked.
