@@ -708,7 +708,7 @@ int main(int argc, char **argv)
 		static const struct {
 			const char *ver;
 			const char *offer;
-			const char *policy;
+			const char *policy; /* NULL: -O no-touch-required */
 			const char *ovr;
 			int expect_ok;
 		} hcases[] = {
@@ -721,9 +721,18 @@ int main(int argc, char **argv)
 			{ "2", "3", "any", "plain", 0 },
 			{ "2", "3", "any", "user-bag", 0 },
 			{ "2", "3", "any", "user-plain", 0 },
-			{ "2", "3", "any", "current-set", 1 },
+			{ "2", "3", "any", "current-set", 0 },
 			{ "4", "15", "presence", "plain", 0 },
+			{ "4", "15", "presence", "current-set", 0 },
+			{ "4", "15", "presence", "any", 0 },
 			{ "4", "15", "presence", "user-plain", 0 },
+			{ "2", "3", NULL, "current-set", 0 },
+			{ "2", "3", NULL, "any", 0 },
+			{ "2", "3", NULL, "user-bag", 0 },
+			{ "2", "3", NULL, "user-plain", 0 },
+			{ "2", "3", NULL, "plain", 1 },
+			{ "2", "3", "any", "any", 1 },
+			{ "2", "3", "current-set", "current-set", 1 },
 			{ "4", "15", "passcode", "plain", 0 },
 			{ "4", "15", "passcode", "any", 0 },
 			{ "4", "15", "passcode", "user-plain", 0 },
@@ -731,26 +740,32 @@ int main(int argc, char **argv)
 		size_t i;
 
 		for (i = 0; i < sizeof(hcases) / sizeof(hcases[0]); i++) {
+			const char *want = hcases[i].policy ? hcases[i].policy :
+					   "no-touch-required";
+
 			reset_env();
 			setenv("AURORA_SEP_SK_FAKE_VERSION", hcases[i].ver, 1);
 			setenv("AURORA_SEP_SK_FAKE_OFFER", hcases[i].offer, 1);
-			setenv("AURORA_SEP_SK_POLICY", hcases[i].policy, 1);
+			if (hcases[i].policy)
+				setenv("AURORA_SEP_SK_POLICY", hcases[i].policy, 1);
 			setenv("AURORA_SEP_SK_FAKE_HANDLE_OVERRIDE", hcases[i].ovr, 1);
-			call_enroll(SSH_SK_ECDSA, SSH_SK_USER_PRESENCE_REQD, &resp, &out);
+			call_enroll(SSH_SK_ECDSA,
+				    hcases[i].policy ? SSH_SK_USER_PRESENCE_REQD : 0,
+				    &resp, &out);
 			if (hcases[i].expect_ok) {
 				if (out.rc == 0 && resp != NULL)
-					ok("stronger handle (%s) accepted for policy=%s",
-					   hcases[i].ovr, hcases[i].policy);
+					ok("matching handle (%s) accepted for policy=%s",
+					   hcases[i].ovr, want);
 				else
-					bad("stronger handle (%s) rejected for policy=%s (rc=%d err='%s')",
-					    hcases[i].ovr, hcases[i].policy, out.rc, out.err);
+					bad("matching handle (%s) rejected for policy=%s (rc=%d err='%s')",
+					    hcases[i].ovr, want, out.rc, out.err);
 			} else {
 				if (out.rc == SSH_SK_ERR_UNSUPPORTED && resp == NULL)
-					ok("weaker handle (%s) refused for policy=%s (resp=NULL)",
-					   hcases[i].ovr, hcases[i].policy);
+					ok("different handle (%s) refused for policy=%s (resp=NULL)",
+					   hcases[i].ovr, want);
 				else
-					bad("weaker handle (%s) accepted for policy=%s (rc=%d resp=%p)",
-					    hcases[i].ovr, hcases[i].policy, out.rc, (void *)resp);
+					bad("different handle (%s) accepted for policy=%s (rc=%d resp=%p)",
+					    hcases[i].ovr, want, out.rc, (void *)resp);
 			}
 			free_enroll_resp(resp);
 		}

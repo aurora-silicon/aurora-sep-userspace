@@ -170,27 +170,28 @@ static int backend_create_flags(uint32_t *offered)
 }
 
 /*
- * Verify that the returned "SEPK" handle actually carries an enclave
- * access-control policy at least as strict as requested. Ref-key handles from
+ * Verify that the returned "SEPK" handle carries exactly the requested enclave
+ * access-control policy. A different one is refused even if it is stricter: a
+ * current-set key returned for any would stop working for good when a finger is
+ * enrolled or removed, which the user did not ask for. Ref-key handles from
  * /dev/sep-key are stateless wrapped blobs (there is no delete ioctl and no
  * slot allocated in the enclave store), so discarding a rejected handle leaves
  * no orphan key behind in the enclave.
  */
 static int handle_matches_policy(uint32_t requested, const uint8_t *handle, size_t len)
 {
-	if (requested == 0)
-		return len > 0;
 	if (len <= SEP_HANDLE_HDR_V1 || memcmp(handle, "SEPK", 4) != 0)
 		return 0;
 	switch (requested) {
+	case 0:
+		return handle[4] == 1 && handle[5] == 0;
 	case SEP_KEY_CREATE_BIOMETRY_CURRENT_SET:
 		return handle[4] == 1 && handle[5] == SEP_HANDLE_BIOMETRY;
 	case SEP_KEY_CREATE_BIOMETRY_ANY:
 		return handle[4] == 1 &&
-		       (handle[5] == SEP_HANDLE_BIOMETRY ||
-			handle[5] == (SEP_HANDLE_BIOMETRY | SEP_HANDLE_BIOMETRY_ANY));
+		       handle[5] == (SEP_HANDLE_BIOMETRY | SEP_HANDLE_BIOMETRY_ANY);
 	case SEP_KEY_CREATE_USER_PRESENCE:
-		return enclave_enforced(handle, len);
+		return handle[4] == 2 && enclave_enforced(handle, len);
 	case SEP_KEY_CREATE_DEVICE_PASSCODE:
 		return handle[4] == 2 && len > SEP_HANDLE_HDR_V2 &&
 		       handle[5] == SEP_HANDLE_USER_BAG;
